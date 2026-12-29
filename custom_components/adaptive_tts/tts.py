@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, override
@@ -28,6 +28,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .audio import synthesize
+from .cache import in_flight_result, isolate_result
 from .const import (
     CACHE_POLICY_OPTION,
     CONF_BACKUP,
@@ -41,7 +42,7 @@ from .const import (
     SCOPE_NEXT_REQUEST,
     SCOPE_PERSISTENT,
 )
-from .helpers import entry_config, get_tts_entity
+from .helpers import device_info, entry_config, get_tts_entity
 from .policy import PolicySnapshot, PreparedPolicy, ResolvedRequest, VoiceOverride
 from .providers import (
     PREFERRED_OUTPUT_OPTIONS,
@@ -53,6 +54,7 @@ from .providers import (
     voice_catalog,
 )
 from .routing import ConditionalVoiceRouter, language_matches
+from .settings import speech_settings
 from .status import VoiceStatus
 
 _LOGGER = logging.getLogger(__name__)
@@ -113,12 +115,13 @@ async def async_setup_entry(
 class AdaptiveTTSEntity(TextToSpeechEntity):
     """A policy-aware wrapper around another TTS entity."""
 
-    _attr_has_entity_name = True
+    _attr_has_entity_name = False
     is_adaptive_tts = True
 
     def __init__(self, entry: ConfigEntry) -> None:
         """Initialize the entity."""
         self._entry = entry
+        self._attr_device_info = device_info(entry)
         self._last_capabilities: dict[str, Any] = {}
         self._attr_name = entry.title
         self._attr_unique_id = entry.entry_id
@@ -127,8 +130,8 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
         self._override_store: Store[dict[str, str | None]] | None = None
         self._override_lock = asyncio.Lock()
         self._conditional_voice_router = ConditionalVoiceRouter(entry)
-        self._cache_epoch = secrets.token_hex(12)
         self._cancel_expiry = None
+        self._cancel_next_expiry = None
         self.retired = False
         self.status = VoiceStatus(self, entry)
         self.async_on_remove(self._retire)
@@ -255,7 +258,10 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
     @property
     def next_voice_override(self) -> VoiceOverride | None:
         """Return the pending one-shot voice override."""
-        return self._next_voice_override
+        value = self._next_voice_override
+        if value and value.until and value.until <= dt_util.utcnow():
+            return None
+        return value
 
     @property
     def _config(self) -> dict[str, Any]:
@@ -282,6 +288,10 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
     @property
     def provider_ids(self) -> tuple[str, str | None]:
         return self.underlying_entity_id, self._config.get(CONF_BACKUP) or None
+
+    @property
+    def first_audio_timeout(self) -> float:
+        return speech_settings(self._entry)["first_audio_timeout"]
 
     @property
     def _provider_key(self) -> str:
@@ -424,6 +434,7 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
         if override:
             scope = SCOPE_NEXT_REQUEST if self.next_voice_override else SCOPE_PERSISTENT
         routes = tuple(self._conditional_voice_router.matching_voices())
+        settings = speech_settings(self._entry)
         return PolicySnapshot(
             primary_id,
             backup_id,
@@ -431,7 +442,9 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
             routes,
             scope,
             override,
-            self._cache_epoch if routes or backup_id or override else None,
+            settings["override_failure"] == "require_voice",
+            settings["backup_voices"],
+            self._provider_key,
             available,
         )
 
@@ -483,12 +496,15 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
         """Build desired Set state without publishing it yet."""
         current = self._voice_override_state()
         if duration == DURATION_NEXT_REQUEST:
+            if until and (until.tzinfo is None or until <= dt_util.utcnow()):
+                raise HomeAssistantError("Choose a future expiration date and time")
             return _VoiceOverrideState(
                 persistent=current.persistent,
                 next_request=VoiceOverride(
                     voice=override.voice,
                     language=override.language,
                     token=secrets.token_hex(8),
+                    until=until,
                 ),
             )
         if duration == DURATION_UNTIL:
@@ -546,6 +562,8 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
 
     def _apply_voice_override_state_locked(self, state: _VoiceOverrideState) -> None:
         """Publish a fully prepared override state without awaiting."""
+        if self._persistent_voice_override != state.persistent:
+            self.status.override_changed()
         self._persistent_voice_override = state.persistent
         self._next_voice_override = state.next_request
         self._schedule_expiry()
@@ -591,6 +609,22 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
             self._apply_voice_override_state_locked(desired)
 
     def _schedule_expiry(self) -> None:
+        if self._cancel_next_expiry:
+            self._cancel_next_expiry()
+            self._cancel_next_expiry = None
+        pending = self._next_voice_override
+        if pending and pending.until and not self.retired and self.hass:
+
+            async def expire_next(_now):
+                async with self._override_lock:
+                    if self._next_voice_override is pending and not self.retired:
+                        self._next_voice_override = None
+                        self._cancel_next_expiry = None
+                        self.status.refresh()
+
+            self._cancel_next_expiry = async_track_point_in_utc_time(
+                self.hass, expire_next, pending.until
+            )
         if self._cancel_expiry:
             self._cancel_expiry()
             self._cancel_expiry = None
@@ -604,6 +638,7 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
                     return
                 self._persistent_voice_override = None
                 self._cancel_expiry = None
+                self.status.override_changed()
                 self.status.refresh()
                 try:
                     await self._async_write_persistent_voice_override_locked(None)
@@ -636,16 +671,22 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
             await router.async_setup(self.hass)
             if self.retired:
                 return
-            self.status.stop()
+            self.status.stop(updating=True)
+            self._attr_name = self._entry.title
+            self._attr_device_info = device_info(self._entry)
+            self.async_write_ha_state()
             self._conditional_voice_router.async_unload()
             self._conditional_voice_router = router
             await self.status.start()
+            self.status.refresh(catalog_changed=True)
         finally:
             if self._conditional_voice_router is not router:
                 router.async_unload()
 
     def _retire(self) -> None:
         self.retired = True
+        if self._cancel_next_expiry:
+            self._cancel_next_expiry()
         if self._cancel_expiry:
             self._cancel_expiry()
         self.status.stop()
@@ -656,28 +697,42 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
         snapshot: PolicySnapshot,
         language: str | None,
         options: Mapping[str, Any] | None,
+        on_unavailable: Callable[[str], None] | None = None,
     ) -> Iterator[ResolvedRequest]:
         primary = self._underlying_for_entity_id(snapshot.underlying_entity_id)
         locale = language or self.default_language
+        strict = snapshot.require_voice and snapshot.voice_override is not None
         if snapshot.available and usable(primary):
             try:
                 yield from primary_requests(primary, snapshot, locale, options or {})
             except Exception as err:
-                if not snapshot.backup:
+                if on_unavailable:
+                    on_unavailable("Primary provider could not serve request")
+                if strict or not snapshot.backup:
                     if isinstance(err, HomeAssistantError):
                         raise
                     raise HomeAssistantError(
                         "Could not read TTS provider metadata"
                     ) from err
-        elif not snapshot.backup:
-            raise HomeAssistantError(
-                f"Underlying TTS entity {snapshot.underlying_entity_id} "
-                "is not available"
-            )
-        if snapshot.backup:
+        else:
+            if on_unavailable:
+                on_unavailable("Primary provider unavailable")
+            if strict or not snapshot.backup:
+                raise HomeAssistantError(
+                    f"Underlying TTS entity {snapshot.underlying_entity_id} "
+                    "is not available"
+                )
+        if snapshot.backup and not strict:
             backup = self._underlying_for_entity_id(snapshot.backup)
             if usable(backup):
-                yield backup_request(backup, snapshot.backup, locale)
+                attempt = backup_request(
+                    backup, snapshot.backup, locale, snapshot.backup_voices
+                )
+                yield attempt
+                if attempt.language in snapshot.backup_voices:
+                    standard = backup_request(backup, snapshot.backup, locale)
+                    if standard.options != attempt.options:
+                        yield standard
 
     @callback
     def resolve_request(
@@ -697,10 +752,15 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
 
     async def _synthesize(self, request: TTSAudioRequest) -> TTSAudioResponse:
         snapshot = self._snapshot(request.options)
+        prepared = (request.options or {}).get(CACHE_POLICY_OPTION)
+        stream = in_flight_result(self.hass, prepared)
         if snapshot.override_scope == SCOPE_NEXT_REQUEST:
             async with self._override_lock:
-                if self._next_voice_override == snapshot.voice_override:
+                if self.next_voice_override == snapshot.voice_override:
                     self._next_voice_override = None
+                    if self._cancel_next_expiry:
+                        self._cancel_next_expiry()
+                        self._cancel_next_expiry = None
                     self.status.refresh()
                 else:
                     # This uniquely keyed request lost a claim. Never consume a
@@ -713,27 +773,46 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
                         else None,
                     )
 
-        def failed(attempt: ResolvedRequest) -> None:
-            # HA has already chosen a cache key. Rotate it *before* retrying
-            # so recovered requests never hit audio from a degraded attempt.
-            self._cache_epoch = secrets.token_hex(12)
-            self.status.failed(attempt)
+        failure = None
+
+        def failed(attempt: ResolvedRequest, reason: str) -> None:
+            nonlocal failure
+            failure = self.status.failed(attempt, reason)
+
+        def skipped_primary(reason: str) -> None:
+            if failure is None:
+                failed(
+                    ResolvedRequest(
+                        snapshot.underlying_entity_id,
+                        request.language,
+                        {},
+                        "Primary provider",
+                    ),
+                    reason,
+                )
 
         actual, response = await synthesize(
-            self._attempts(snapshot, request.language, request.options),
+            self._attempts(
+                snapshot, request.language, request.options, skipped_primary
+            ),
             self._underlying_for_entity_id,
             request.message_gen,
             failed,
+            self.first_audio_timeout,
         )
-        if prepared := (request.options or {}).get(CACHE_POLICY_OPTION):
+        if prepared is not None:
             prepared.actual = actual
-            if prepared.catalog is not None and (
-                (snapshot.available and actual.underlying_entity_id == snapshot.backup)
-                or self.cache_catalog(snapshot) != prepared.catalog
+            if (
+                failure is not None
+                or prepared.bind().override_scope == SCOPE_NEXT_REQUEST
+                or actual.underlying_entity_id == snapshot.backup
+                or (
+                    prepared.catalog is not None
+                    and self.cache_catalog(snapshot) != prepared.catalog
+                )
             ):
-                # The provider changed after the cache lookup but before audio.
-                self._cache_epoch = secrets.token_hex(12)
-        self.status.record(actual)
+                isolate_result(self.hass, stream)
+        self.status.record(actual, failure)
         return response
 
     @override

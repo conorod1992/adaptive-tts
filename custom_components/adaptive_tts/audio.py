@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncGenerator, Callable, Iterator
 
@@ -17,37 +18,119 @@ from .policy import ResolvedRequest
 _LOGGER = logging.getLogger(__name__)
 
 
+class EmptyAudio(HomeAssistantError):
+    """The provider generated no playable content for this message."""
+
+
 class ReplayText:
-    """Retain the consumed text prefix only until the first audio is available."""
+    """One demand-driven source reader, one independent cursor per attempt.
+
+    Cloud and Wyoming can keep a writer alive after audio fails. ElevenLabs
+    can cancel its reader mid-token. Neither task may own, cancel or compete
+    for the original conversation generator.
+    """
 
     def __init__(self, source: AsyncGenerator[str]) -> None:
         self.source = source
-        self.prefix: list[str] = []
         self.can_retry = True
-        self._size = 0
+        self._parts: list[str] = []
+        self._size = self._cursor = self._attempt = 0
+        self._need = asyncio.Event()
+        self._ready = asyncio.Event()
+        self._done = self._pulling = False
+        self._reader: asyncio.Task | None = None
+        self._timer: asyncio.Timeout | None = None
+        self.error: Exception | asyncio.CancelledError | None = None
+
+    def begin(self, timer: asyncio.Timeout) -> None:
+        self._attempt += 1
+        self._cursor = 0
+        self._timer = timer
+        self._ready.set()  # Retire a failed provider's waiting reader.
+
+    def finish_attempt(self) -> None:
+        self._timer = None
 
     def commit(self) -> None:
         self.can_retry = False
-        self.prefix.clear()
+        # A retry may emit audio before it has consumed the entire prefix.
+        del self._parts[: self._cursor]
+        self._cursor = 0
 
-    async def read(self) -> AsyncGenerator[str]:
-        # A retry can emit its first audio while still replaying text.
-        # commit() then clears the buffer, so iterate an independent snapshot.
-        for part in tuple(self.prefix):
-            yield part
+    async def _pump(self) -> None:
         try:
-            async for part in self.source:
-                if self.can_retry:
-                    self._size += len(part)
-                    if self._size > 65536 or len(self.prefix) >= 4096:
-                        self.commit()
-                    else:
-                        self.prefix.append(part)
+            while True:
+                await self._need.wait()
+                self._need.clear()
+                self._pulling = True
+                try:
+                    part = await anext(self.source)
+                except StopAsyncIteration:
+                    return
+                self._size += len(part)
+                if self.can_retry and (self._size > 65536 or len(self._parts) >= 4096):
+                    self.commit()
+                self._pulling = False
+                self._parts.append(part)
+                self._ready.set()
+        except (Exception, asyncio.CancelledError) as err:
+            self.error = err
+            self.can_retry = False
+        finally:
+            self._done = True
+            self._ready.set()
+
+    def read(self) -> AsyncGenerator[str]:
+        # Bind now, even if a background task starts iterating much later.
+        return self._read(self._attempt)
+
+    async def _read(self, attempt: int) -> AsyncGenerator[str]:
+        while attempt == self._attempt:
+            if self._cursor < len(self._parts):
+                part = self._parts[self._cursor]
+                self._cursor += 1
+                if not self.can_retry and self._cursor == len(self._parts):
+                    self._parts.clear()
+                    self._cursor = 0
                 yield part
-        except Exception:
-            # An input error must never cause a partial message to be replayed.
-            self.commit()
-            raise
+                continue
+            if self._done:
+                return
+
+            self._ready.clear()
+            if not self._pulling and not self._done:
+                self._need.set()
+            if self._reader is None:
+                self._reader = asyncio.create_task(
+                    self._pump(), name="adaptive_tts_text_reader"
+                )
+
+            # Don't charge Assist's text generation time to the provider.
+            # Keep the *remaining* budget across fragments, never reset it.
+            timer = self._timer
+            if timer and not timer.expired() and (deadline := timer.when()) is not None:
+                remaining = deadline - asyncio.get_running_loop().time()
+                timer.reschedule(None)
+                try:
+                    await self._ready.wait()
+                finally:
+                    if timer is self._timer and not timer.expired():
+                        timer.reschedule(asyncio.get_running_loop().time() + remaining)
+            else:
+                await self._ready.wait()
+
+    async def close(self) -> None:
+        self._attempt += 1
+        self._ready.set()
+        if self._reader:
+            self._reader.cancel()
+            await asyncio.gather(self._reader, return_exceptions=True)
+        if close := getattr(self.source, "aclose", None):
+            await close()
+
+    def check_input(self) -> None:
+        if self.error is not None:
+            raise self.error
 
 
 async def _checked_audio(
@@ -70,8 +153,13 @@ async def _checked_audio(
         raise HomeAssistantError(
             f"Streaming TTS audio failed in {provider_id}: {err}"
         ) from err
+    finally:
+        # A listener can disconnect after the first chunk. Release the
+        # provider's socket/writer immediately, even when it still has audio.
+        if close := getattr(chunks, "aclose", None):
+            await close()
     if not received:
-        raise HomeAssistantError(f"No TTS audio returned by {provider_id}")
+        raise EmptyAudio(f"No TTS audio returned by {provider_id}")
 
 
 async def _generate(
@@ -104,6 +192,7 @@ async def _generate(
         )
 
     message = "".join([part async for part in text.read()])
+    text.check_input()
     result = await provider.async_get_tts_audio(
         message, request.language, dict(request.options)
     )
@@ -111,7 +200,7 @@ async def _generate(
         raise HomeAssistantError(f"Invalid TTS audio returned by {provider_id}")
     extension, data = result
     if not extension or not data:
-        raise HomeAssistantError(f"No TTS audio returned by {provider_id}")
+        raise EmptyAudio(f"No TTS audio returned by {provider_id}")
     if not isinstance(extension, str) or not isinstance(data, bytes):
         raise HomeAssistantError(f"Invalid TTS audio returned by {provider_id}")
 
@@ -121,56 +210,103 @@ async def _generate(
     return TTSAudioResponse(extension, single_chunk())
 
 
-async def _prepend(first: bytes, rest: AsyncGenerator[bytes]) -> AsyncGenerator[bytes]:
-    yield first
-    async for chunk in rest:
-        yield chunk
+async def _prepend(
+    first: bytes,
+    rest: AsyncGenerator[bytes],
+    text: ReplayText,
+    on_error: Callable[[], None],
+) -> AsyncGenerator[bytes]:
+    try:
+        # Enter this cleanup scope before handing the stream to Core. An
+        # unstarted async generator ignores aclose(), leaking a waiting reader
+        # if a listener disconnects between synthesis and the first read.
+        yield b""
+        yield first
+        async for chunk in rest:
+            text.check_input()
+            yield chunk
+        text.check_input()
+    except Exception:
+        on_error()
+        raise
+    finally:
+        try:
+            await rest.aclose()
+        finally:
+            await text.close()
 
 
 async def synthesize(
     attempts: Iterator[ResolvedRequest],
     provider_for: Callable[[str], TextToSpeechEntity | None],
     source: AsyncGenerator[str],
-    on_failure: Callable[[ResolvedRequest], None],
+    on_failure: Callable[[ResolvedRequest, str], None],
+    first_audio_seconds: float = 15,
 ) -> tuple[ResolvedRequest, TTSAudioResponse]:
-    """Try a routed voice, normal settings, then the optional backup.
-
-    Prime the generator before exposing a format to Core. If it fails after
-    this point the error propagates, without duplicating any audible speech.
-    """
+    """Prime each attempt within its provider budget, before exposing audio."""
     text = ReplayText(source)
     failure: HomeAssistantError | None = None
-    for request in attempts:
-        provider_id = request.underlying_entity_id
-        try:
-            provider = provider_for(provider_id)
-            if provider is None or not provider.available:
-                raise HomeAssistantError(
-                    f"Underlying TTS entity {provider_id} is unavailable"
+    committed = False
+    try:
+        for request in attempts:
+            provider_id = request.underlying_entity_id
+            try:
+                provider = provider_for(provider_id)
+                if provider is None or not provider.available:
+                    raise HomeAssistantError(
+                        f"Underlying TTS entity {provider_id} is unavailable"
+                    )
+                async with asyncio.timeout(first_audio_seconds) as timer:
+                    text.begin(timer)
+                    try:
+                        response = await _generate(provider, request, text)
+                        first = await anext(response.data_gen)
+                        text.check_input()
+                    finally:
+                        text.finish_attempt()
+            except Exception as err:
+                if text.error is not None:
+                    if isinstance(text.error, asyncio.CancelledError):
+                        raise text.error from None
+                    raise HomeAssistantError(
+                        f"Interrupted TTS input: {text.error}"
+                    ) from text.error
+                reason = (
+                    "No audio returned"
+                    if isinstance(err, EmptyAudio)
+                    else (
+                        "First audio timed out"
+                        if isinstance(err, TimeoutError)
+                        else "Speech generation failed"
+                    )
                 )
-            response = await _generate(provider, request, text)
-            first = await anext(response.data_gen)
-        except Exception as err:
-            on_failure(request)
-            failure = (
-                err
-                if isinstance(err, HomeAssistantError)
-                else HomeAssistantError(
-                    f"TTS generation failed in {provider_id}: {err}"
+                on_failure(request, reason)
+                failure = (
+                    err
+                    if isinstance(err, HomeAssistantError)
+                    else HomeAssistantError(f"{reason} in {provider_id}: {err}")
                 )
+                if not text.can_retry:
+                    if failure is err:
+                        raise
+                    raise failure from err
+                _LOGGER.debug(
+                    "TTS attempt failed for %s (%s)", provider_id, type(err).__name__
+                )
+                continue
+            text.commit()
+            audio = _prepend(
+                first,
+                response.data_gen,
+                text,
+                lambda request=request: on_failure(request, "Audio stream interrupted"),
             )
-            if not text.can_retry:
-                if failure is err:
-                    raise
-                raise failure from err
-            _LOGGER.debug(
-                "TTS attempt failed for %s (%s)", provider_id, type(err).__name__
-            )
-            continue
-        text.commit()
-        return request, TTSAudioResponse(
-            response.extension, _prepend(first, response.data_gen)
-        )
-    if failure:
-        raise failure
-    raise HomeAssistantError("No compatible TTS provider available")
+            await anext(audio)  # Internal sentinel, never sent to the listener.
+            committed = True
+            return request, TTSAudioResponse(response.extension, audio)
+        if failure:
+            raise failure
+        raise HomeAssistantError("No compatible TTS provider available")
+    finally:
+        if not committed:
+            await text.close()

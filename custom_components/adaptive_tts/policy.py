@@ -36,7 +36,9 @@ class PolicySnapshot:
     routes: tuple[RoutingVoice, ...]
     override_scope: str | None
     voice_override: VoiceOverride | None
-    epoch: str | None
+    require_voice: bool
+    backup_voices: dict[str, str]
+    primary_key: str
     available: bool
 
     def cache_key(self, nonce: str, catalog: tuple = ()) -> str:
@@ -47,7 +49,9 @@ class PolicySnapshot:
             "backup": self.backup,
             "available": self.available,
             "defaults": self.defaults,
-            "epoch": self.epoch,
+            "identity": self.primary_key,
+            "require_voice": self.require_voice,
+            "backup_voices": self.backup_voices,
             "catalog": catalog,
             "routes": [asdict(route) for route in self.routes],
             "override": (override.language, override.voice) if override else None,
@@ -55,7 +59,7 @@ class PolicySnapshot:
         if self.override_scope == SCOPE_NEXT_REQUEST:
             # Concurrent streams must never reuse a one-shot cache entry.
             data["request"] = nonce
-        return "adaptive-v3:" + json.dumps(
+        return "adaptive-v4:" + json.dumps(
             data, sort_keys=True, separators=(",", ":"), default=str
         )
 
@@ -69,6 +73,7 @@ class ResolvedRequest:
     options: dict[str, Any]
     reason: str
     rule: RoutingVoice | None = None
+    override_token: str | None = None
 
 
 @dataclass(slots=True, eq=False)

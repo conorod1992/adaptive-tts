@@ -24,11 +24,13 @@ from homeassistant.helpers.condition import (
 from .const import (
     CONF_BACKUP,
     CONF_ROUTING_RULES,
+    CONF_SPEECH_SETTINGS,
     CONF_UNDERLYING_TTS_ENTITY,
     DATA_ENTITIES,
     DOMAIN,
 )
 from .helpers import entry_config, provider_errors, provider_options
+from .settings import SPEECH_SETTINGS, speech_settings
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,6 +47,12 @@ class RoutingVoice:
     respect_voice: bool = False
     speed: float | str | None = None
     style: str | None = None
+    position: int = 0
+
+    @property
+    def label(self) -> str:
+        """A readable error label even when multiple rules have the same name."""
+        return f"{self.position}. {self.rule_name}"
 
     def applies(self, language: str, explicit_voice: bool) -> bool:
         """A language without a region matches every variant of that language."""
@@ -150,6 +158,7 @@ class ConditionalVoiceRouter:
                     rule.get("respect_voice", False),
                     rule.get("speed"),
                     rule.get("style"),
+                    number,
                 )
                 checks = await compile_conditions(
                     hass, rule["conditions"], tracked=self.tracked_entities
@@ -184,7 +193,7 @@ class ConditionalVoiceRouter:
                 if conditions_match(rule.checkers):
                     matches.append(rule.route)
             except Exception:
-                self.evaluation_errors[rule.route.rule_name] = (
+                self.evaluation_errors[rule.route.rule_id] = (
                     "Could not evaluate conditions"
                 )
         return matches
@@ -322,6 +331,8 @@ def websocket_routing_get(
         vol.Required("entity_id"): str,
         vol.Required("rules"): list,
         vol.Optional("base_rules"): list,
+        vol.Optional("settings"): SPEECH_SETTINGS,
+        vol.Optional("base_settings"): SPEECH_SETTINGS,
         vol.Optional("config_entry_id"): str,
         vol.Optional("providers"): {
             vol.Required("primary"): cv.entity_id,
@@ -349,6 +360,10 @@ async def websocket_routing_save(
         ):
             raise vol.Invalid("Rules changed elsewhere. Reload before saving.")
         options = dict(entry.options)
+        if "settings" in msg and msg.get("base_settings") != speech_settings(entry):
+            raise vol.Invalid(
+                "Speech settings changed elsewhere. Reload before saving."
+            )
         if settings := msg.get("providers"):
             if entity.provider_ids != (
                 settings["previous_primary"],
@@ -365,7 +380,15 @@ async def websocket_routing_save(
                     raise vol.Invalid(
                         "Select distinct, available, non-Adaptive TTS providers."
                     )
-                options = provider_options(hass, options, values)
+                options = provider_options(hass, entry, values)
+        if "settings" in msg:
+            settings = msg["settings"]
+            backup = options.get(CONF_BACKUP, entry.data.get(CONF_BACKUP))
+            if settings["backup_voices"] and not backup:
+                raise vol.Invalid(
+                    "Select a backup provider before choosing its voices."
+                )
+            options[CONF_SPEECH_SETTINGS] = settings
         if rules or CONF_ROUTING_RULES in entry.data:
             options[CONF_ROUTING_RULES] = rules
         else:
@@ -378,7 +401,14 @@ async def websocket_routing_save(
         _LOGGER.exception("Could not save Conditional Voice Routing rules")
         connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, str(err))
         return
-    connection.send_result(msg["id"], {"saved": True, "rules": rules})
+    connection.send_result(
+        msg["id"],
+        {
+            "saved": True,
+            "rules": rules,
+            **({"settings": settings} if "settings" in msg else {}),
+        },
+    )
 
 
 def async_register_websocket_commands(hass: HomeAssistant) -> None:

@@ -149,7 +149,7 @@ def primary_requests(
     language: str,
     options: Mapping[str, Any],
 ) -> Iterator[ResolvedRequest]:
-    """Retry a rejected automatic route once with ordinary pipeline settings."""
+    """Offer the selected voice, then distinct ordinary pipeline settings."""
     provider_id = snapshot.underlying_entity_id
     supplied = {
         key: value
@@ -161,8 +161,8 @@ def primary_requests(
         locale = override.language or language
         try:
             validate_voice(provider, provider_id, locale, override.voice)
-        except InvalidVoice:
-            if snapshot.override_scope == SCOPE_NEXT_REQUEST:
+        except HomeAssistantError:
+            if snapshot.require_voice:
                 raise
             # A removed persistent voice remains stored and resumes if restored.
         else:
@@ -175,7 +175,23 @@ def primary_requests(
                 else "Timed override"
                 if override.until
                 else "Persistent override",
+                override_token=override.token,
             )
+            # A rejected manual voice may fall back to ordinary pipeline
+            # settings, without unexpectedly selecting another automatic rule.
+            if snapshot.require_voice or language not in provider.supported_languages:
+                return
+            reason = "Requested voice" if supplied.get("voice") else "Provider default"
+            if locale == language and normal.get("voice") == override.voice:
+                # The pipeline may itself have requested the rejected voice.
+                # Keep its other options, but avoid repeating the same request.
+                normal.pop("voice")
+                if default := snapshot.defaults.get("voice"):
+                    if default == override.voice:
+                        return
+                    normal["voice"] = default
+                reason = "Provider default"
+            yield ResolvedRequest(provider_id, language, normal, reason)
             return
     for route in snapshot.routes:
         if not route.applies(language, bool(supplied.get("voice"))):
@@ -198,7 +214,10 @@ def primary_requests(
 
 
 def backup_request(
-    provider: TextToSpeechEntity, provider_id: str, language: str
+    provider: TextToSpeechEntity,
+    provider_id: str,
+    language: str,
+    voices: Mapping[str, str] | None = None,
 ) -> ResolvedRequest:
     """Keep the incoming language, accepting a different accent when necessary."""
     languages = provider.supported_languages
@@ -217,6 +236,12 @@ def backup_request(
             raise HomeAssistantError(
                 f"Backup provider {provider_id} does not support {language}"
             )
-    return ResolvedRequest(
-        provider_id, locale, provider_defaults(provider), "Backup provider"
-    )
+    defaults = provider_defaults(provider)
+    if voice := (voices or {}).get(locale):
+        try:
+            validate_voice(provider, provider_id, locale, voice)
+        except HomeAssistantError:
+            pass  # A stale preference must not disable a healthy backup.
+        else:
+            defaults["voice"] = voice
+    return ResolvedRequest(provider_id, locale, defaults, "Backup provider")

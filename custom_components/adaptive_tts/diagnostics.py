@@ -75,6 +75,7 @@ async def async_get_config_entry_diagnostics(
             "provider": status.get("provider"),
             "language": status.get("language"),
             "last_provider": (status.get("last") or {}).get("provider"),
+            "last_error": status.get("last_error"),
         },
         "adaptive_tts_version": VERSION,
         "underlying_tts_entity_id": entity_id,
@@ -91,6 +92,9 @@ async def async_get_config_entry_diagnostics(
             else None,
             "suspended": bool(status.get("suspended")),
             "next_request_pending": pending is not None,
+            "next_request_until": pending.until.isoformat()
+            if pending and pending.until
+            else None,
             "next_request_language": pending.language if pending else None,
             "next_request_voice": pending.voice if pending else None,
         },

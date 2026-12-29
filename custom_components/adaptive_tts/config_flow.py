@@ -103,7 +103,7 @@ class AdaptiveTTSOptionsFlow(OptionsFlow):
                     changes[CONF_BACKUP] = None
                 return self.async_create_entry(
                     title="",
-                    data=provider_options(self.hass, self._entry.options, changes),
+                    data=provider_options(self.hass, self._entry, changes),
                 )
 
         schema = vol.Schema(

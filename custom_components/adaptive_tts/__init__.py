@@ -5,13 +5,15 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-from homeassistant.components import panel_custom
+from homeassistant.components import panel_custom, websocket_api
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import (
     async_track_entity_registry_updated_event,
     async_track_state_change_event,
@@ -29,6 +31,7 @@ from .const import (
     STATIC_URL_PATH,
 )
 from .helpers import entry_config, is_adaptive_entity, sync_provider_ids
+from .inspection import websocket_simulate, websocket_subscribe
 from .preview import async_register_websocket_commands
 from .routing import (
     async_register_websocket_commands as async_register_routing_commands,
@@ -80,6 +83,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             require_admin=True,
         )
         async_register_websocket_commands(hass)
+        websocket_api.async_register_command(hass, websocket_simulate)
+        websocket_api.async_register_command(hass, websocket_subscribe)
         async_register_routing_commands(hass)
         async_register_routing_test_commands(hass)
         domain_data[DATA_FRONTEND_REGISTERED] = True
@@ -124,7 +129,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
 
     # Companion platforms bind to the already loaded wrapper.
+    devices = dr.async_get(hass)
+    identifiers = {(DOMAIN, entry.entry_id)}
+    previous_device = devices.async_get_device(identifiers=identifiers)
     await hass.config_entries.async_forward_entry_setups(entry, [Platform.TTS])
+    # Seed the new device from the 2.4 TTS entity. Current Core requires
+    # the main entity without a separate name to inherit its device area.
+    if not previous_device and (
+        device := devices.async_get_device(identifiers=identifiers)
+    ):
+        registry = er.async_get(hass)
+        tts_id = registry.async_get_entity_id("tts", DOMAIN, entry.entry_id)
+        if (
+            tts_id
+            and (item := registry.async_get(tts_id))
+            and item.area_id
+            and not device.area_id
+        ):
+            assigned = devices.async_update_device(device.id, area_id=item.area_id)
+            if assigned and assigned.area_id == item.area_id and not item.name:
+                registry.async_update_entity(tts_id, area_id=None)
     await hass.config_entries.async_forward_entry_setups(
         entry, [Platform.SENSOR, Platform.SELECT]
     )
@@ -174,6 +198,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if entity is None:
                 return
             current = entry_config(updated)
+            if (
+                device := devices.async_get_device(identifiers=identifiers)
+            ) and device.name != updated.title:
+                devices.async_update_device(device.id, name=updated.title)
             if any(current.get(key) != config.get(key) for key in PROVIDER_KEYS):
                 await hass.config_entries.async_reload(updated.entry_id)
             else:

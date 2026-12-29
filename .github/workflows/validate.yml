@@ -47,7 +47,17 @@ jobs:
       - run: npm run test:browser
 
   real-ha:
-    name: real-ha (stable)
+    name: real-ha (${{ matrix.channel }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - channel: stable
+            requirements: requirements_real_ha.txt
+            suites: tests_real_ha
+          - channel: minimum
+            requirements: requirements_real_ha_minimum.txt
+            suites: tests tests_real_ha
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -55,13 +65,14 @@ jobs:
         with:
           python-version: "3.14"
           cache: pip
-      - run: python -m pip install -r requirements_real_ha.txt
-      - run: python -m pip install --upgrade -c requirements_test_constraints.txt homeassistant
+      - run: python -m pip install -r ${{ matrix.requirements }}
+      - if: matrix.channel == 'stable'
+        run: python -m pip install --upgrade -c requirements_test_constraints.txt homeassistant
       - run: python scripts/install_real_ha_component_requirements.py
       - run: python -m playwright install --with-deps chromium --only-shell
       - name: Show Home Assistant version
         run: python -c "from homeassistant.const import __version__; print(__version__)"
-      - run: python -m scripts.run_real_ha_tests tests_real_ha
+      - run: python -m scripts.run_real_ha_tests ${{ matrix.suites }}
 
   real-ha-upcoming:
     name: real-ha (upcoming)

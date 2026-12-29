@@ -50,6 +50,10 @@
       "title": "Check voice routing rules for {name}",
       "description": "Review the conditions and voice settings of these rules in Adaptive TTS. Other valid rules continue to work.\n\n{details}"
     },
+    "override_failed": {
+      "title": "Repeated voice override failures for {name}",
+      "description": "{details}. The override is still saved. Try another voice or clear it in Adaptive TTS."
+    },
     "invalid_override": {
       "title": "Voice override suspended for {name}",
       "description": "Select another voice or clear the override in Adaptive TTS. The saved override will resume if the voice returns.\n\n{details}"

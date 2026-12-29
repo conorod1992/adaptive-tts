@@ -11,9 +11,11 @@ from homeassistant.core import callback
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import (
+    async_track_point_in_utc_time,
     async_track_state_change_event,
     async_track_time_interval,
 )
+from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .policy import ResolvedRequest, VoiceOverride
@@ -26,13 +28,15 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 
-def _describe(request: ResolvedRequest) -> dict:
+def describe_request(request: ResolvedRequest) -> dict:
     return {
         "provider": request.underlying_entity_id,
         "voice": request.options.get("voice"),
         "language": request.language,
         "reason": request.reason,
         "rule": request.rule.rule_name if request.rule else None,
+        "rule_id": request.rule.rule_id if request.rule else None,
+        "rule_position": request.rule.position if request.rule else None,
     }
 
 
@@ -54,15 +58,18 @@ class VoiceStatus:
         self.entry = entry
         self.signal = f"{DOMAIN}_voice_{entry.entry_id}"
         self.last: dict | None = None
+        self.last_error: dict | None = None
         self.current: dict = {}
         self._subscriptions = []
         self._issues: dict[str, str] = {}
-        self._rejected: dict[str, str] = {}
+        self._failures: dict[str, int] = {}
+        self._forget = {}
+        self._missing = {}
+        self._confirmed_missing: set[str] = set()
         self._active = False
         self.catalog_version = 0
 
     async def start(self) -> None:
-        self._rejected.clear()
         self._active = True
         self.refresh()
         router = self.entity._conditional_voice_router
@@ -92,11 +99,21 @@ class VoiceStatus:
                 )
             )
 
-    def stop(self) -> None:
+    def stop(self, *, updating=False) -> None:
         self._active = False
         for unsub in self._subscriptions:
             unsub()
         self._subscriptions.clear()
+        for cancel in self._forget.values():
+            cancel()
+        self._forget.clear()
+        self._failures.clear()
+        if updating:
+            return
+        for cancel in self._missing.values():
+            cancel()
+        self._missing.clear()
+        self._confirmed_missing.clear()
         for key in list(self._issues):
             self._repair(key, "")
 
@@ -119,22 +136,96 @@ class VoiceStatus:
             ir.async_delete_issue(self.entity.hass, DOMAIN, issue_id)
             self._issues.pop(key, None)
 
-    def failed(self, attempt: ResolvedRequest) -> None:
-        if attempt.rule:
-            self._rejected[attempt.rule.rule_name] = "Synthesis failed"
-            self.refresh()
+    def _track_missing(self, missing: list[str]) -> None:
+        """Only raise Repairs after three continuous minutes per provider."""
+        for provider in self._missing.keys() - set(missing):
+            self._missing.pop(provider)()
+        self._confirmed_missing.intersection_update(missing)
+        for provider in missing:
+            if provider in self._confirmed_missing or provider in self._missing:
+                continue
 
-    def record(self, request: ResolvedRequest) -> None:
-        if request.rule:
-            self._rejected.pop(request.rule.rule_name, None)
-        self.last = _describe(request)
+            @callback
+            def confirm(_now, key=provider):
+                self._missing.pop(key, None)
+                self._confirmed_missing.add(key)
+                self.refresh()
+
+            self._missing[provider] = async_track_point_in_utc_time(
+                self.entity.hass, confirm, dt_util.utcnow() + timedelta(minutes=3)
+            )
+        self._repair("missing_provider", ", ".join(sorted(self._confirmed_missing)))
+
+    def _forget_failure(self, key: str) -> None:
+        self._failures.pop(key, None)
+        if cancel := self._forget.pop(key, None):
+            cancel()
+
+    def override_changed(self) -> None:
+        self._forget_failure("persistent")
+
+    def _failure_key(self, request: ResolvedRequest) -> str | None:
+        """A late result must not flag or clear a newer override or edited rule."""
+        if request.rule and any(
+            route is request.rule
+            for route in self.entity._conditional_voice_router.routes
+        ):
+            return f"rule:{request.rule.rule_id}"
+        if (
+            request.override_token
+            and (current := self.entity.persistent_voice_override)
+            and current.token == request.override_token
+        ):
+            return "persistent"
+        return None
+
+    def failed(self, attempt: ResolvedRequest, reason: str) -> dict:
+        """Publish only fixed error categories, never exception or message text."""
+        self.last_error = {
+            "time": dt_util.utcnow().isoformat(),
+            "provider": attempt.underlying_entity_id,
+            "reason": reason,
+            "attempt": attempt.reason,
+            "rule_id": attempt.rule.rule_id if attempt.rule else None,
+            "recovered_by": None,
+        }
+        key = self._failure_key(attempt)
+        if self._active and key and reason == "Speech generation failed":
+            # A single failed message is weak evidence of a bad voice. Require
+            # repeated failures in a five-minute window, then expire the warning.
+            count = self._failures.get(key, 0)
+            self._forget_failure(key)
+            self._failures[key] = count + 1
+
+            @callback
+            def forget(_now):
+                self._forget.pop(key, None)
+                self._failures.pop(key, None)
+                self.refresh()
+
+            self._forget[key] = async_track_point_in_utc_time(
+                self.entity.hass, forget, dt_util.utcnow() + timedelta(minutes=5)
+            )
+        self.refresh()
+        return self.last_error
+
+    def record(self, request: ResolvedRequest, error: dict | None = None) -> None:
+        if key := self._failure_key(request):
+            self._forget_failure(key)
+        if error is not None and error is self.last_error:
+            self.last_error = {
+                **error,
+                "recovered_by": request.underlying_entity_id,
+                "recovery": request.reason,
+            }
+        self.last = describe_request(request)
         self.refresh()
 
     def describe(self, language: str | None = None) -> dict:
         """Expose selection without consuming a pending override or disclosing text."""
         entity = self.entity
         try:
-            current = _describe(entity.resolve_request(language, {}))
+            current = describe_request(entity.resolve_request(language, {}))
         except Exception:
             current = {
                 "reason": "Unavailable",
@@ -144,7 +235,12 @@ class VoiceStatus:
                 "rule": None,
             }
         router = entity._conditional_voice_router
-        errors = {**router.errors, **router.evaluation_errors, **self._rejected}
+        errors = dict(router.errors)
+        for route in router.routes:
+            if error := router.evaluation_errors.get(route.rule_id):
+                errors[route.label] = error
+            if self._failures.get(f"rule:{route.rule_id}", 0) >= 2:
+                errors[route.label] = "Repeated synthesis failures"
         primary = entity._underlying
         suspended = None
         if usable(primary):
@@ -174,9 +270,9 @@ class VoiceStatus:
                         else:
                             break
                 except InvalidVoice as err:
-                    errors[route.rule_name] = str(err)
+                    errors[route.label] = str(err)
                 except Exception:
-                    errors[route.rule_name] = "Could not read provider settings"
+                    errors[route.label] = "Could not read provider settings"
             if override := entity.persistent_voice_override:
                 try:
                     validate_voice(
@@ -192,6 +288,7 @@ class VoiceStatus:
         return {
             **current,
             "last": self.last,
+            "last_error": self.last_error,
             "next_request": _override(entity.next_voice_override),
             "persistent": _override(entity.persistent_voice_override),
             "suspended": suspended,
@@ -220,7 +317,13 @@ class VoiceStatus:
             missing.append(primary_id)
         if backup_id and not usable(entity.backup):
             missing.append(backup_id)
-        self._repair("missing_provider", ", ".join(missing))
+        self._track_missing(missing)
+        self._repair(
+            "override_failed",
+            "Check the selected voice and provider"
+            if self._failures.get("persistent", 0) >= 2 and summary["persistent"]
+            else "",
+        )
         self._repair(
             "invalid_rules",
             "; ".join(
