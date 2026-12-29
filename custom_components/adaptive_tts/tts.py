@@ -729,7 +729,7 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
                     backup, snapshot.backup, locale, snapshot.backup_voices
                 )
                 yield attempt
-                if attempt.language in snapshot.backup_voices:
+                if snapshot.backup_voices:
                     standard = backup_request(backup, snapshot.backup, locale)
                     if standard.options != attempt.options:
                         yield standard

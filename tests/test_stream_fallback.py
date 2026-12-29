@@ -95,6 +95,8 @@ async def test_no_retry_after_first_audio(pair):
     with pytest.raises(HomeAssistantError, match="interrupted"):
         await anext(result.data_gen)
     assert backup.calls == []
+    assert entity.status.last_error["reason"] == "Audio stream interrupted"
+    assert not entity.status.last_error["recovered_by"]
 
 
 async def test_cancelled_input_is_not_replayed(pair):

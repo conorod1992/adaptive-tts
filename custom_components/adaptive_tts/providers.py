@@ -213,6 +213,11 @@ def primary_requests(
     yield ResolvedRequest(provider_id, language, normal, reason)
 
 
+def _locale_key(locale: str) -> str:
+    """Providers use both BCP 47 hyphens and locale-style underscores."""
+    return locale.replace("_", "-").casefold()
+
+
 def backup_request(
     provider: TextToSpeechEntity,
     provider_id: str,
@@ -223,21 +228,28 @@ def backup_request(
     languages = provider.supported_languages
     locale = language
     if locale not in languages:
-        base = language.replace("_", "-").split("-")[0].lower()
-        locale = next(
-            (
-                item
-                for item in languages
-                if item.replace("_", "-").split("-")[0].lower() == base
-            ),
-            None,
-        )
+        key = _locale_key(language)
+        locale = next((item for item in languages if _locale_key(item) == key), None)
+        if not locale:
+            base = key.partition("-")[0]
+            locale = next(
+                (item for item in languages if language_matches(base, item)), None
+            )
         if not locale:
             raise HomeAssistantError(
                 f"Backup provider {provider_id} does not support {language}"
             )
     defaults = provider_defaults(provider)
-    if voice := (voices or {}).get(locale):
+    choices = voices or {}
+    voice = choices.get(locale) or next(
+        (
+            value
+            for code, value in choices.items()
+            if _locale_key(code) == _locale_key(locale)
+        ),
+        None,
+    )
+    if voice:
         try:
             validate_voice(provider, provider_id, locale, voice)
         except HomeAssistantError:

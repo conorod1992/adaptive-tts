@@ -461,10 +461,11 @@ provider, including retries and previews.
 
 Check **Last error** in the panel immediately after a failure. **Settings →
 System → Repairs** reports a missing provider after three continuous minutes,
-which allows for startup and short outages. A single empty reply does not
-flag a rule as broken. Repeated synthesis errors for a rule or persistent
-override within five minutes raise a warning. A successful attempt with that
-voice or five minutes without another error clears the warning.
+which allows for startup and short outages. An empty reply, connection
+failure or first audio timeout does not flag a rule as broken. Two synthesis
+errors for a rule or persistent override within five minutes raise a warning.
+A successful attempt with that voice or five minutes without another error
+clears the warning.
 
 Invalid rules and missing persistent voices are reported separately. Use the
 rule number and name in **Configure** to find the affected rule, even when

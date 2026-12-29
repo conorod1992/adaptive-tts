@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import AsyncGenerator, Callable, Iterator
 
+from aiohttp import ClientConnectionError
 from homeassistant.components.tts import (
     TextToSpeechEntity,
     TTSAudioRequest,
@@ -20,6 +21,22 @@ _LOGGER = logging.getLogger(__name__)
 
 class EmptyAudio(HomeAssistantError):
     """The provider generated no playable content for this message."""
+
+
+def _failure_reason(error: BaseException) -> str:
+    """Classify wrapped transport errors without exposing exception content."""
+    # A provider and our streaming wrapper can each chain a HomeAssistantError.
+    for _ in range(4):
+        if isinstance(error, EmptyAudio):
+            return "No audio returned"
+        if isinstance(error, TimeoutError):
+            return "First audio timed out"
+        if isinstance(error, (ConnectionError, ClientConnectionError)):
+            return "Provider connection failed"
+        if error.__cause__ is None:
+            break
+        error = error.__cause__
+    return "Speech generation failed"
 
 
 class ReplayText:
@@ -271,15 +288,7 @@ async def synthesize(
                     raise HomeAssistantError(
                         f"Interrupted TTS input: {text.error}"
                     ) from text.error
-                reason = (
-                    "No audio returned"
-                    if isinstance(err, EmptyAudio)
-                    else (
-                        "First audio timed out"
-                        if isinstance(err, TimeoutError)
-                        else "Speech generation failed"
-                    )
-                )
+                reason = _failure_reason(err)
                 on_failure(request, reason)
                 failure = (
                     err

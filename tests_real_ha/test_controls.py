@@ -167,6 +167,49 @@ async def test_transient_and_repeated_rule_failures_are_distinct(
     assert not entity.status.current["rule_errors"]
 
 
+async def test_equivalent_backup_locale_wins_over_different_accent(hass, wrapper):
+    entry, sources = wrapper
+    sources[BACKUP]._attr_supported_languages = ["en-GB", "en_US"]
+    entity = await configure(
+        hass,
+        entry,
+        **{
+            CONF_BACKUP: BACKUP,
+            CONF_SPEECH_SETTINGS: {
+                "backup_voices": {"en-GB": "soft", "en_US": "other"}
+            },
+        },
+    )
+    sources[PRIMARY]._attr_available = False
+    assert await speak(hass, entity, language="en-US") == b"other"
+    assert sources[BACKUP].calls[-1][1] == "en_US"
+    # A provider changing the spelling of a locale need not lose its voice.
+    sources[BACKUP]._attr_supported_languages = ["en-GB", "en-US"]
+    assert await speak(hass, entity, language="en-US") == b"other"
+    sources[BACKUP].rejected.add("other")
+    assert await speak(hass, entity, language="en-US") == b"piper"
+
+
+async def test_transport_failure_does_not_flag_a_valid_rule(hass, wrapper):
+    entry, sources = wrapper
+    entity = await configure(hass, entry, **{CONF_BACKUP: BACKUP})
+    hass.states.async_set("input_boolean.night", "on")
+
+    async def offline(*_args):
+        raise HomeAssistantError("Private provider response") from ConnectionError(
+            "Do not expose transport details"
+        )
+
+    sources[PRIMARY].async_get_tts_audio = offline
+    for text in ("One", "Two"):
+        assert await speak(hass, entity, text) == b"piper"
+    status = entity.status.current
+    assert not status["rule_errors"]
+    assert status["last_error"]["reason"] == "Provider connection failed"
+    assert status["last_error"]["recovered_by"] == BACKUP
+    assert "transport details" not in str(status)
+
+
 async def test_short_provider_dropout_never_raises_issue(hass, wrapper, freezer):
     entry, sources = wrapper
     key = f"{entry.entry_id}_missing_provider"
