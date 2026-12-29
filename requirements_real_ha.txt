@@ -3,3 +3,4 @@ mutagen>=1.47.0
 # This harness still patches habluetooth.util.recover_adapter (removed in v10).
 habluetooth<10
 pytest-homeassistant-custom-component==0.13.375
+playwright==1.66.1

@@ -1,8 +1,19 @@
 class AdaptiveTtsPanel extends HTMLElement {
+  _languageName(code) {
+    try {
+      const language = new Intl.DisplayNames([this._hass.language || "en"], { type: "language" }).of(
+        code.replaceAll("_", "-"),
+      );
+      return language && language !== code ? language + " (" + code + ")" : code;
+    } catch {
+      return code;
+    }
+  }
+
   set hass(value) {
     const previousAvailability = this._selectedAvailability;
     this._hass = value;
-    if (this.isConnected && !this._loaded && !this._loading) {
+    if (this.isConnected && !this._loaded && !this._loading && !this._loadFailed) {
       this._load();
       return;
     }
@@ -24,14 +35,13 @@ class AdaptiveTtsPanel extends HTMLElement {
     this.attachShadow({ mode: "open" });
     this.shadowRoot.innerHTML = `
       <style>
-        :host { display: block; padding: 24px; color: var(--primary-text-color); }
-        .page { max-width: 880px; margin: 0 auto; display: grid; gap: 20px; }
-        ha-card { padding: 24px; }
-        h1 { margin: 0 0 8px; font-size: 24px; font-weight: 500; }
+        :host { display: block; color: var(--primary-text-color); }
+        .page { max-width: 1040px; margin: 0 auto; display: grid; gap: 20px; }
+        ha-card { display:block; min-width:0; padding: 24px; }
         h2 { margin: 0 0 8px; font-size: 20px; font-weight: 500; }
         .intro { color: var(--secondary-text-color); margin: 0 0 24px; }
         .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
-        label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--secondary-text-color); }
+        label { min-width: 0; display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--secondary-text-color); }
         select, input, textarea {
           box-sizing: border-box; width: 100%; padding: 10px 12px;
           color: var(--primary-text-color); background: var(--card-background-color);
@@ -39,6 +49,7 @@ class AdaptiveTtsPanel extends HTMLElement {
         }
         textarea { min-height: 120px; resize: vertical; }
         .option-json { min-height: 72px; }
+        [hidden] { display:none !important; }
         .full { grid-column: 1 / -1; }
         .actions { margin-top: 18px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
         button {
@@ -60,28 +71,24 @@ class AdaptiveTtsPanel extends HTMLElement {
         code { font-family: var(--code-font-family, monospace); }
         .hint { color: var(--secondary-text-color); font-size: 13px; }
         @media (max-width: 700px) {
-          :host { padding: 12px; }
+          dl { grid-template-columns: minmax(0,1fr); }
           ha-card { padding: 18px; }
-          .grid { grid-template-columns: 1fr; }
+          .grid { grid-template-columns: minmax(0, 1fr); }
         }
       </style>
       <div class="page">
         <ha-card>
-          <h1>Adaptive TTS</h1>
-          <p class="intro">Control temporary or persistent voice overrides, or test TTS output without changing an Assist pipeline.</p>
-
           <h2>Voice override</h2>
-          <p class="intro">Choose an Adaptive TTS entity, then select the language and one of the voices exposed by its wrapped provider.</p>
+          <p class="intro">Override the saved rules for one announcement, until a specific time or until cleared.</p>
           <div class="grid">
-            <label>Adaptive TTS entity
-              <select id="override-engine"></select>
-            </label>
             <label>Duration
               <select id="override-duration">
                 <option value="next_request">Next TTS request</option>
                 <option value="until_changed">Until changed again</option>
+                <option value="until">Until a date and time</option>
               </select>
             </label>
+            <label id="deadline" hidden>Until (your local time)<input type="datetime-local" id="override-until"></label>
             <label>Language
               <select id="override-language"></select>
             </label>
@@ -91,6 +98,13 @@ class AdaptiveTtsPanel extends HTMLElement {
           </div>
           <div class="actions">
             <button id="set-override">Set voice override</button>
+            <label>Clear
+              <select id="override-scope">
+                <option value="all">All overrides</option>
+                <option value="next_request">Next request only</option>
+                <option value="persistent">Persistent or timed only</option>
+              </select>
+            </label>
             <button id="clear-override" class="secondary">Clear override</button>
             <span class="hint">Persistent overrides survive Home Assistant restarts. Next-request overrides are consumed by the next synthesis request.</span>
           </div>
@@ -99,13 +113,13 @@ class AdaptiveTtsPanel extends HTMLElement {
         </ha-card>
 
         <ha-card>
-          <h2>TTS Test</h2>
-          <p class="intro">Compare a source TTS entity with its Adaptive TTS wrapper without changing an Assist pipeline.</p>
+          <h2>Speech preview</h2>
+          <p class="intro">Compare saved routing with the provider directly. A preview through Adaptive TTS uses any pending next-request override.</p>
           <div class="grid">
             <label>Assist pipeline
               <select id="pipeline"><option value="">Direct TTS selection</option></select>
             </label>
-            <label>TTS entity
+            <label>Preview through
               <select id="engine"></select>
             </label>
             <label>Language
@@ -137,8 +151,12 @@ class AdaptiveTtsPanel extends HTMLElement {
         </ha-card>
       </div>`;
 
-    this.shadowRoot.getElementById("override-engine").addEventListener("change", () => this._overrideEngineChanged());
-    this.shadowRoot.getElementById("override-language").addEventListener("change", () => this._overrideLanguageChanged());
+    this.shadowRoot.getElementById("override-duration").onchange = (event) => {
+      this.shadowRoot.getElementById("deadline").hidden = event.target.value !== "until";
+    };
+    this.shadowRoot
+      .getElementById("override-language")
+      .addEventListener("change", () => this._overrideLanguageChanged());
     this.shadowRoot.getElementById("set-override").addEventListener("click", () => this._setOverride());
     this.shadowRoot.getElementById("clear-override").addEventListener("click", () => this._clearOverride());
     this.shadowRoot.getElementById("pipeline").addEventListener("change", () => this._pipelineChanged());
@@ -152,35 +170,34 @@ class AdaptiveTtsPanel extends HTMLElement {
   async _load() {
     if (this._loaded || this._loading || !this._hass || !this.shadowRoot) return;
     this._loading = true;
+    this._loadFailed = false;
     this._resetLoadControls();
     try {
-      const data = await this._hass.callWS({ type: "adaptive_tts/info" });
+      const data = this.context || (await this._hass.callWS({ type: "adaptive_tts/info" }));
       this._data = data;
       const pipeline = this.shadowRoot.getElementById("pipeline");
       for (const item of data.pipelines) this._appendOption(pipeline, item.id, item.name);
 
       const engine = this.shadowRoot.getElementById("engine");
       for (const item of data.engines) {
-        const suffix = item.is_adaptive ? " (Adaptive)" : " (Source)";
+        const mode = item.is_adaptive
+          ? "Adaptive routing"
+          : item.engine_id === this.context?.backup
+            ? "Backup provider directly"
+            : "Primary provider directly";
         const availability = item.available === false ? " — unavailable" : "";
-        this._appendOption(engine, item.engine_id, `${item.name}${suffix}${availability}`);
+        this._appendOption(engine, item.engine_id, (this.context ? mode : item.name) + availability);
       }
       if (!data.engines.length) throw new Error("No TTS entities are configured.");
       const firstAvailableEngine = data.engines.find((item) => item.available !== false);
       if (firstAvailableEngine) engine.value = firstAvailableEngine.engine_id;
 
-      const overrideEngine = this.shadowRoot.getElementById("override-engine");
-      const adaptiveEngines = data.engines.filter((candidate) => candidate.is_adaptive);
-      for (const item of adaptiveEngines) {
-        const availability = item.available === false ? " — unavailable" : "";
-        this._appendOption(overrideEngine, item.engine_id, `${item.name}${availability}`);
-      }
-      const hasAdaptive = overrideEngine.options.length > 0;
-      this.shadowRoot.getElementById("set-override").disabled = !hasAdaptive;
-      this.shadowRoot.getElementById("clear-override").disabled = !hasAdaptive;
-      if (hasAdaptive) {
-        const firstAvailableAdaptive = adaptiveEngines.find((item) => item.available !== false);
-        if (firstAvailableAdaptive) overrideEngine.value = firstAvailableAdaptive.engine_id;
+      const wrapper = data.engines.find((item) => item.is_adaptive);
+      this._entityId = wrapper?.engine_id;
+      this.shadowRoot.getElementById("set-override").disabled = !wrapper;
+      this.shadowRoot.getElementById("clear-override").disabled = !wrapper;
+      if (wrapper) {
+        engine.value = this._entityId;
         await this._overrideEngineChanged();
       } else {
         this._showOverrideError("No Adaptive TTS entities are configured.");
@@ -191,6 +208,7 @@ class AdaptiveTtsPanel extends HTMLElement {
       this._selectedAvailability = this._selectedAvailabilitySnapshot(this._hass);
     } catch (err) {
       this._loaded = false;
+      this._loadFailed = true;
       this._showError(err);
       this._showOverrideError(err);
     } finally {
@@ -214,7 +232,7 @@ class AdaptiveTtsPanel extends HTMLElement {
     const pipeline = this.shadowRoot.getElementById("pipeline");
     pipeline.replaceChildren();
     this._appendOption(pipeline, "", "Direct TTS selection");
-    for (const id of ["engine", "language", "voice", "override-engine", "override-language", "override-voice"]) {
+    for (const id of ["engine", "language", "voice", "override-language", "override-voice"]) {
       this.shadowRoot.getElementById(id).replaceChildren();
     }
     this.shadowRoot.getElementById("options").replaceChildren();
@@ -236,7 +254,8 @@ class AdaptiveTtsPanel extends HTMLElement {
   _requestIsCurrent(counterName, requestId, selectId, expectedValue) {
     return (
       this[counterName] === requestId &&
-      this.shadowRoot.getElementById(selectId).value === expectedValue
+      (selectId === "override-engine" ? this._entityId : this.shadowRoot.getElementById(selectId).value) ===
+        expectedValue
     );
   }
 
@@ -258,15 +277,13 @@ class AdaptiveTtsPanel extends HTMLElement {
   }
 
   _generationIsCurrent(requestId, fingerprint) {
-    return (
-      this._generationRequestId === requestId &&
-      this._generationFingerprint() === fingerprint
-    );
+    return this._generationRequestId === requestId && this._generationFingerprint() === fingerprint;
   }
 
   _invalidateGeneration() {
     this._generationRequestId = (this._generationRequestId || 0) + 1;
     this._clearResult();
+    this._syncAvailabilityControls();
   }
 
   _invalidateOverrideAction() {
@@ -275,10 +292,32 @@ class AdaptiveTtsPanel extends HTMLElement {
 
   _overrideActionIsCurrent(requestId, context) {
     if (this._overrideActionRequestId !== requestId) return false;
-    if (this.shadowRoot.getElementById("override-engine").value !== context.entityId) return false;
-    if (context.language !== undefined && this.shadowRoot.getElementById("override-language").value !== context.language) return false;
-    if (context.voice !== undefined && this.shadowRoot.getElementById("override-voice").value.trim() !== context.voice) return false;
-    if (context.duration !== undefined && this.shadowRoot.getElementById("override-duration").value !== context.duration) return false;
+    if (this._entityId !== context.entityId) return false;
+    if (
+      context.language !== undefined &&
+      this.shadowRoot.getElementById("override-language").value !== context.language
+    )
+      return false;
+    if (
+      context.voice !== undefined &&
+      this.shadowRoot.getElementById("override-voice").value.trim() !== context.voice
+    )
+      return false;
+    if (
+      context.until !== undefined &&
+      this.shadowRoot.getElementById("override-until").value !== context.until
+    )
+      return false;
+    if (
+      context.scope !== undefined &&
+      this.shadowRoot.getElementById("override-scope").value !== context.scope
+    )
+      return false;
+    if (
+      context.duration !== undefined &&
+      this.shadowRoot.getElementById("override-duration").value !== context.duration
+    )
+      return false;
     return true;
   }
 
@@ -290,7 +329,7 @@ class AdaptiveTtsPanel extends HTMLElement {
 
   _selectedAvailabilitySnapshot(hass) {
     const engineId = this.shadowRoot?.getElementById("engine")?.value ?? "";
-    const overrideEngineId = this.shadowRoot?.getElementById("override-engine")?.value ?? "";
+    const overrideEngineId = this._entityId ?? "";
     return {
       engineId,
       engineAvailable: this._entityAvailability(hass, engineId),
@@ -328,23 +367,33 @@ class AdaptiveTtsPanel extends HTMLElement {
     const engineId = this.shadowRoot.getElementById("engine").value;
     const language = this.shadowRoot.getElementById("language").value;
     this.shadowRoot.getElementById("generate").disabled = !(
+      (this._generationPendingId == null || this._generationPendingId !== this._generationRequestId) &&
       this._engineInfo &&
       this._engineInfoLanguage === language &&
       this._engineAvailable(engineId, this._engineInfo)
     );
 
-    const overrideEngineId = this.shadowRoot.getElementById("override-engine").value;
+    const overrideEngineId = this._entityId;
     const overrideLanguage = this.shadowRoot.getElementById("override-language").value;
     const voice = this.shadowRoot.getElementById("override-voice");
     const hasVoiceChoice = voice.tagName !== "SELECT" || voice.options.length > 0;
     const actionPending = this._overrideActionPendingId != null;
-    this.shadowRoot.getElementById("set-override").disabled = actionPending || !(
-      this._overrideEngineInfo &&
-      this._overrideEngineInfoLanguage === overrideLanguage &&
-      this._engineAvailable(overrideEngineId, this._overrideEngineInfo) &&
-      hasVoiceChoice
-    );
+    this.shadowRoot.getElementById("set-override").disabled =
+      actionPending ||
+      !(
+        this._overrideEngineInfo &&
+        this._overrideEngineInfo.primary_available !== false &&
+        this._overrideEngineInfoLanguage === overrideLanguage &&
+        this._engineAvailable(overrideEngineId, this._overrideEngineInfo) &&
+        hasVoiceChoice
+      );
     this.shadowRoot.getElementById("clear-override").disabled = actionPending || !overrideEngineId;
+  }
+
+  refreshProvider() {
+    // The wrapper remains available when the primary fails over to a backup.
+    void this._overrideEngineChanged();
+    if (this.shadowRoot.getElementById("engine").value === this._entityId) void this._engineChanged();
   }
 
   async _overrideEngineChanged() {
@@ -355,7 +404,7 @@ class AdaptiveTtsPanel extends HTMLElement {
     this._overrideLanguageRequestId = (this._overrideLanguageRequestId || 0) + 1;
     const requestId = (this._overrideEngineRequestId || 0) + 1;
     this._overrideEngineRequestId = requestId;
-    const engineId = this.shadowRoot.getElementById("override-engine").value;
+    const engineId = this._entityId;
     const setButton = this.shadowRoot.getElementById("set-override");
     setButton.disabled = true;
     if (!engineId) {
@@ -368,15 +417,16 @@ class AdaptiveTtsPanel extends HTMLElement {
       this._overrideEngineInfo = info;
       const language = this.shadowRoot.getElementById("override-language");
       language.replaceChildren();
-      if (!this._engineAvailable(engineId, info)) {
+      if (!this._engineAvailable(engineId, info) || info.primary_available === false) {
         this._replaceVoiceControl("override-voice", [], true, false);
         this._showOverrideError(
-          "The selected Adaptive TTS entity is currently unavailable. You can still clear an existing override.",
+          "The primary provider is currently unavailable. You can still clear an existing override.",
         );
         this._syncAvailabilityControls();
         return;
       }
-      for (const item of info.supported_languages) this._appendOption(language, item, item);
+      for (const item of info.supported_languages || [])
+        this._appendOption(language, item, this._languageName(item));
       if (info.default_language && info.supported_languages.includes(info.default_language)) {
         language.value = info.default_language;
       }
@@ -397,7 +447,7 @@ class AdaptiveTtsPanel extends HTMLElement {
     this._overrideEngineInfoLanguage = null;
     const requestId = (this._overrideLanguageRequestId || 0) + 1;
     this._overrideLanguageRequestId = requestId;
-    const engineId = this.shadowRoot.getElementById("override-engine").value;
+    const engineId = this._entityId;
     const language = this.shadowRoot.getElementById("override-language").value;
     const setButton = this.shadowRoot.getElementById("set-override");
     setButton.disabled = true;
@@ -407,24 +457,20 @@ class AdaptiveTtsPanel extends HTMLElement {
     }
     try {
       const info = await this._hass.callWS({ type: "adaptive_tts/engine", engine_id: engineId, language });
-      if (!this._requestIsCurrent("_overrideLanguageRequestId", requestId, "override-language", language)) return;
-      if (this.shadowRoot.getElementById("override-engine").value !== engineId) return;
+      if (!this._requestIsCurrent("_overrideLanguageRequestId", requestId, "override-language", language))
+        return;
+      if (this._entityId !== engineId) return;
       this._overrideEngineInfo = info;
-      if (!this._engineAvailable(engineId, info)) {
+      if (!this._engineAvailable(engineId, info) || info.primary_available === false) {
         this._replaceVoiceControl("override-voice", [], true, false);
         this._showOverrideError(
-          "The selected Adaptive TTS entity is currently unavailable. You can still clear an existing override.",
+          "The primary provider is currently unavailable. You can still clear an existing override.",
         );
         this._syncAvailabilityControls();
         return;
       }
       this._overrideEngineInfoLanguage = language;
-      const voice = this._replaceVoiceControl(
-        "override-voice",
-        info.voices,
-        info.voices_enumerated,
-        false,
-      );
+      const voice = this._replaceVoiceControl("override-voice", info.voices, info.voices_enumerated, false);
       if (info.voices_enumerated && voice.options.length === 0) {
         this._showOverrideError("The wrapped TTS provider exposes no selectable voices for this language.");
       }
@@ -449,8 +495,10 @@ class AdaptiveTtsPanel extends HTMLElement {
       control.type = "text";
       control.placeholder = includeDefault ? "Provider default or voice ID" : "Provider voice ID";
     }
-    control.addEventListener("input", () => this._invalidateGeneration());
-    control.addEventListener("change", () => this._invalidateGeneration());
+    if (id === "voice") {
+      control.addEventListener("input", () => this._invalidateGeneration());
+      control.addEventListener("change", () => this._invalidateGeneration());
+    }
     current.replaceWith(control);
     return control;
   }
@@ -458,7 +506,7 @@ class AdaptiveTtsPanel extends HTMLElement {
   async _setOverride() {
     this._clearOverrideMessages();
     const context = {
-      entityId: this.shadowRoot.getElementById("override-engine").value,
+      entityId: this._entityId,
       language: this.shadowRoot.getElementById("override-language").value,
       voice: this.shadowRoot.getElementById("override-voice").value.trim(),
       duration: this.shadowRoot.getElementById("override-duration").value,
@@ -477,15 +525,27 @@ class AdaptiveTtsPanel extends HTMLElement {
       if (!this._overrideEngineInfo || this._overrideEngineInfoLanguage !== context.language) {
         throw new Error("Voice details are still loading. Try again in a moment.");
       }
+      if (context.duration === "until")
+        context.until = this.shadowRoot.getElementById("override-until").value;
+      const until = new Date(context.until);
+      if (context.duration === "until" && !(until.getTime() > Date.now()))
+        throw new Error("Choose a future date and time.");
       await this._hass.callService("adaptive_tts", "set_voice_override", {
         entity_id: context.entityId,
         language: context.language,
         voice: context.voice,
         duration: context.duration,
+        ...(context.duration === "until" ? { until: until.toISOString() } : {}),
       });
       if (!this._overrideActionIsCurrent(requestId, context)) return;
-      const durationLabel = context.duration === "next_request" ? "the next TTS request" : "until changed again";
-      this.shadowRoot.getElementById("override-success").textContent = `Voice override set for ${durationLabel}.`;
+      this.dispatchEvent?.(new CustomEvent("override-changed"));
+      const durationLabel =
+        context.duration === "next_request"
+          ? "for the next TTS request"
+          : context.duration === "until"
+            ? "until " + until.toLocaleString()
+            : "until changed again";
+      this.shadowRoot.getElementById("override-success").textContent = `Voice override set ${durationLabel}.`;
     } catch (err) {
       if (this._overrideActionIsCurrent(requestId, context)) this._showOverrideError(err);
     } finally {
@@ -497,7 +557,8 @@ class AdaptiveTtsPanel extends HTMLElement {
   async _clearOverride() {
     this._clearOverrideMessages();
     const context = {
-      entityId: this.shadowRoot.getElementById("override-engine").value,
+      entityId: this._entityId,
+      scope: this.shadowRoot.getElementById("override-scope")?.value,
     };
     const requestId = (this._overrideActionRequestId || 0) + 1;
     this._overrideActionRequestId = requestId;
@@ -507,9 +568,10 @@ class AdaptiveTtsPanel extends HTMLElement {
       if (!context.entityId) throw new Error("Choose an Adaptive TTS entity first.");
       await this._hass.callService("adaptive_tts", "clear_voice_override", {
         entity_id: context.entityId,
-        scope: "all",
+        scope: context.scope || "all",
       });
       if (!this._overrideActionIsCurrent(requestId, context)) return;
+      this.dispatchEvent?.(new CustomEvent("override-changed"));
       this.shadowRoot.getElementById("override-success").textContent = "Voice override cleared.";
     } catch (err) {
       if (this._overrideActionIsCurrent(requestId, context)) this._showOverrideError(err);
@@ -555,7 +617,8 @@ class AdaptiveTtsPanel extends HTMLElement {
         this._syncAvailabilityControls();
         return;
       }
-      for (const item of info.supported_languages) this._appendOption(language, item, item);
+      for (const item of info.supported_languages || [])
+        this._appendOption(language, item, this._languageName(item));
       const requested = preferredLanguage || info.default_language;
       if (requested && info.supported_languages.includes(requested)) language.value = requested;
       await this._languageChanged(preferredVoice);
@@ -592,13 +655,8 @@ class AdaptiveTtsPanel extends HTMLElement {
         return;
       }
       this._engineInfoLanguage = language;
-      const voice = this._replaceVoiceControl(
-        "voice",
-        info.voices,
-        info.voices_enumerated,
-        true,
-      );
-      const defaultVoice = preferredVoice || info.default_options.voice;
+      const voice = this._replaceVoiceControl("voice", info.voices, info.voices_enumerated, true);
+      const defaultVoice = preferredVoice || (info.is_adaptive ? "" : info.default_options?.voice);
       if (defaultVoice) {
         if (voice.tagName === "SELECT") {
           if ([...voice.options].some((item) => item.value === defaultVoice)) voice.value = defaultVoice;
@@ -606,8 +664,11 @@ class AdaptiveTtsPanel extends HTMLElement {
           voice.value = defaultVoice;
         }
       }
-      this.shadowRoot.getElementById("voice-label").style.display =
-        info.supported_options.includes("voice") ? "flex" : "none";
+      this.shadowRoot.getElementById("voice-label").style.display = (info.supported_options || []).includes(
+        "voice",
+      )
+        ? "flex"
+        : "none";
       this._renderOptionInputs();
       this._syncAvailabilityControls();
     } catch (err) {
@@ -622,10 +683,10 @@ class AdaptiveTtsPanel extends HTMLElement {
   _renderOptionInputs() {
     const container = this.shadowRoot.getElementById("options");
     container.replaceChildren();
-    for (const name of this._engineInfo.supported_options.filter((item) => item !== "voice")) {
+    for (const name of (this._engineInfo.supported_options || []).filter((item) => item !== "voice")) {
       const label = document.createElement("label");
       label.textContent = name;
-      const defaultValue = this._engineInfo.default_options[name];
+      const defaultValue = this._engineInfo.default_options?.[name];
       let input;
       if (typeof defaultValue === "boolean") {
         input = document.createElement("select");
@@ -684,6 +745,7 @@ class AdaptiveTtsPanel extends HTMLElement {
     button.disabled = true;
     const requestId = (this._generationRequestId || 0) + 1;
     this._generationRequestId = requestId;
+    this._generationPendingId = requestId;
     const engineId = this.shadowRoot.getElementById("engine").value;
     const language = this.shadowRoot.getElementById("language").value;
     const fingerprint = this._generationFingerprint();
@@ -695,7 +757,7 @@ class AdaptiveTtsPanel extends HTMLElement {
         throw new Error("The selected TTS entity is currently unavailable.");
       }
       const options = {};
-      if (this._engineInfo.supported_options.includes("voice")) {
+      if (this._engineInfo.supported_options?.includes("voice")) {
         const voice = this.shadowRoot.getElementById("voice").value.trim();
         if (voice) options.voice = voice;
       }
@@ -725,11 +787,9 @@ class AdaptiveTtsPanel extends HTMLElement {
         this._showError(err);
       }
     } finally {
-      if (this._generationIsCurrent(requestId, fingerprint)) {
-        button.disabled =
-          !this._engineInfo ||
-          this._engineInfoLanguage !== language ||
-          !this._engineAvailable(engineId, this._engineInfo);
+      if (this._generationPendingId === requestId) {
+        this._generationPendingId = null;
+        this._syncAvailabilityControls();
       }
     }
   }
@@ -748,7 +808,9 @@ class AdaptiveTtsPanel extends HTMLElement {
   _audioFailed() {
     if (this.shadowRoot.getElementById("result").style.display === "none") return;
     this._clearResult();
-    this._showError("Preview audio could not be retrieved. Check the Home Assistant logs for the provider error.");
+    this._showError(
+      "Preview audio could not be retrieved. Check the Home Assistant logs for the provider error.",
+    );
   }
 
   _clearOverrideMessages() {
@@ -760,8 +822,12 @@ class AdaptiveTtsPanel extends HTMLElement {
     this.shadowRoot.getElementById("override-error").textContent = err?.message || String(err);
   }
 
-  _clearError() { this.shadowRoot.getElementById("error").textContent = ""; }
-  _showError(err) { this.shadowRoot.getElementById("error").textContent = err?.message || String(err); }
+  _clearError() {
+    this.shadowRoot.getElementById("error").textContent = "";
+  }
+  _showError(err) {
+    this.shadowRoot.getElementById("error").textContent = err?.message || String(err);
+  }
 }
 
 customElements.define("adaptive-tts-panel", AdaptiveTtsPanel);

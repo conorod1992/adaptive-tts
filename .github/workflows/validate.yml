@@ -58,6 +58,7 @@ jobs:
       - run: python -m pip install -r requirements_real_ha.txt
       - run: python -m pip install --upgrade homeassistant
       - run: python scripts/install_real_ha_component_requirements.py
+      - run: python -m playwright install --with-deps chromium --only-shell
       - name: Show Home Assistant version
         run: python -c "from homeassistant.const import __version__; print(__version__)"
       - run: python -m scripts.run_real_ha_tests tests_real_ha
@@ -87,6 +88,7 @@ jobs:
           python -m pip install --upgrade --force-reinstall \
             "git+https://github.com/home-assistant/core.git@dev"
       - run: python scripts/install_real_ha_component_requirements.py
+      - run: python -m playwright install --with-deps chromium --only-shell
       - name: Show upcoming Home Assistant version
         run: |
           python - <<'PY'

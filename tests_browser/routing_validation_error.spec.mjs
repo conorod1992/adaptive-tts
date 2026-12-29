@@ -120,7 +120,7 @@ test("backend save rejection preserves the user's draft for retry", async ({ pag
 
   await page.locator("#save-rules").click();
   await expect(page.locator("#routing-status")).toHaveText(
-    "Routing rules saved. The Adaptive TTS entity is reloading with the new policy."
+    "Routing rules saved."
   );
   await expect(page.locator("#routing-status")).toHaveClass(/success/);
 
