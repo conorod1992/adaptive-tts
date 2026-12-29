@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 from homeassistant.components import panel_custom
@@ -11,48 +12,43 @@ from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryError
 from homeassistant.helpers import config_validation as cv
-from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.event import (
+    async_track_entity_registry_updated_event,
+    async_track_state_change_event,
+)
 from homeassistant.helpers.typing import ConfigType
 
-from . import tts as tts_platform
 from .const import (
-    CONF_QUIET_END,
-    CONF_QUIET_LANGUAGE,
-    CONF_QUIET_MODE,
-    CONF_QUIET_OPTION,
-    CONF_QUIET_START,
-    CONF_QUIET_VALUE,
-    CONF_UNDERLYING_TTS_ENTITY,
     DATA_ENTITIES,
     DATA_FRONTEND_REGISTERED,
     DATA_SERVICES_REGISTERED,
     DOMAIN,
     PANEL_URL_PATH,
     PANEL_WEB_COMPONENT,
+    PROVIDER_KEYS,
     STATIC_URL_PATH,
 )
-from .helpers import entry_config, is_adaptive_entity
+from .helpers import entry_config, is_adaptive_entity, sync_provider_ids
 from .preview import async_register_websocket_commands
 from .routing import (
     async_register_websocket_commands as async_register_routing_commands,
 )
-from .routing_entity import RoutedAdaptiveTTSEntity
 from .routing_test import (
     async_register_websocket_commands as async_register_routing_test_commands,
 )
 from .services import async_register_services
 from .tts import async_remove_voice_override_storage
 
-PLATFORMS = [Platform.TTS]
+PLATFORMS = [Platform.TTS, Platform.SENSOR, Platform.SELECT]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 _LEGACY_QUIET_KEYS = (
-    CONF_QUIET_MODE,
-    CONF_QUIET_START,
-    CONF_QUIET_END,
-    CONF_QUIET_OPTION,
-    CONF_QUIET_LANGUAGE,
-    CONF_QUIET_VALUE,
+    "quiet_mode",
+    "quiet_start",
+    "quiet_end",
+    "quiet_option",
+    "quiet_language",
+    "quiet_value",
 )
 
 
@@ -80,7 +76,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             frontend_url_path=PANEL_URL_PATH,
             config_panel_domain=DOMAIN,
             webcomponent_name=PANEL_WEB_COMPONENT,
-            module_url=f"{STATIC_URL_PATH}/adaptive-tts-routing-test.js",
+            module_url=f"{STATIC_URL_PATH}/adaptive-tts-root-panel.js",
             require_admin=True,
         )
         async_register_websocket_commands(hass)
@@ -117,30 +113,73 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up an Adaptive TTS config entry."""
-    underlying_entity_id = entry_config(entry)[CONF_UNDERLYING_TTS_ENTITY]
-    if is_adaptive_entity(hass, underlying_entity_id):
+    sync_provider_ids(hass, entry)
+    config = entry_config(entry)
+    providers = [config[key] for key in PROVIDER_KEYS if config.get(key)]
+    if not providers or len(providers) != len(set(providers)):
+        raise ConfigEntryError("Select distinct primary and backup TTS providers")
+    if any(is_adaptive_entity(hass, provider_id) for provider_id in providers):
         raise ConfigEntryError(
             "Adaptive TTS entities cannot wrap other Adaptive TTS entities"
         )
-    entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
 
-    # Keep the mature TTS platform implementation intact while selecting the
-    # policy-aware subclass that adds Conditional Voice Routing.
-    tts_platform.AdaptiveTTSEntity = RoutedAdaptiveTTSEntity
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    # Companion platforms bind to the already loaded wrapper.
+    await hass.config_entries.async_forward_entry_setups(entry, [Platform.TTS])
+    await hass.config_entries.async_forward_entry_setups(
+        entry, [Platform.SENSOR, Platform.SELECT]
+    )
 
     @callback
-    def _async_underlying_state_changed(_event) -> None:
-        """Publish wrapper availability when the provider state changes."""
+    def _async_underlying_state_changed(event) -> None:
         entity = hass.data.get(DOMAIN, {}).get(DATA_ENTITIES, {}).get(entry.entry_id)
         if entity is not None:
+            entity.refresh_capabilities()
             entity.async_write_ha_state()
+            entity.status.refresh(
+                catalog_changed=event is not None
+                and event.data["entity_id"] == entity.underlying_entity_id
+                and (
+                    event.data.get("old_state") is None
+                    or event.data.get("new_state") is None
+                    or event.data["old_state"].state == "unavailable"
+                    or event.data["new_state"].state == "unavailable"
+                    or event.data["old_state"].attributes
+                    != event.data["new_state"].attributes
+                )
+            )
 
-    entry.async_on_unload(
-        async_track_state_change_event(
-            hass, underlying_entity_id, _async_underlying_state_changed
+    @callback
+    def _registry_updated(event) -> None:
+        if event.data.get("old_entity_id") or event.data["action"] == "create":
+            sync_provider_ids(hass, entry)
+
+    for provider_id in providers:
+        entry.async_on_unload(
+            async_track_state_change_event(
+                hass, provider_id, _async_underlying_state_changed
+            )
         )
-    )
+        entry.async_on_unload(
+            async_track_entity_registry_updated_event(
+                hass, provider_id, _registry_updated
+            )
+        )
+
+    update_lock = asyncio.Lock()
+
+    async def _updated(hass: HomeAssistant, updated: ConfigEntry) -> None:
+        """Keep speech, one-shot state and entity IDs live across routing edits."""
+        async with update_lock:
+            entity = hass.data[DOMAIN][DATA_ENTITIES].get(updated.entry_id)
+            if entity is None:
+                return
+            current = entry_config(updated)
+            if any(current.get(key) != config.get(key) for key in PROVIDER_KEYS):
+                await hass.config_entries.async_reload(updated.entry_id)
+            else:
+                await entity.async_update_routing()
+
+    entry.async_on_unload(entry.add_update_listener(_updated))
     return True
 
 
@@ -155,8 +194,3 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Remove storage owned by a permanently deleted config entry."""
     await async_remove_voice_override_storage(hass, entry)
-
-
-async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Reload an entry after its options change."""
-    await hass.config_entries.async_reload(entry.entry_id)

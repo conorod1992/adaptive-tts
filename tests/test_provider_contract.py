@@ -28,7 +28,7 @@ async def _set_persistent_override(entity, hass, source) -> str:
 
 
 @pytest.mark.asyncio
-async def test_non_bytes_one_shot_audio_is_rejected_and_clears_override(
+async def test_non_bytes_one_shot_audio_is_rejected_and_preserves_override(
     hass, tmp_path
 ) -> None:
     """Truthy non-bytes provider data cannot escape the wrapper as valid audio."""
@@ -50,11 +50,11 @@ async def test_non_bytes_one_shot_audio_is_rejected_and_clears_override(
                 "Malformed audio", "en-US", {CACHE_POLICY_OPTION: policy}
             )
 
-    assert entity.persistent_voice_override is None
+    assert entity.persistent_voice_override.voice == "cheerful-gb"
 
 
 @pytest.mark.asyncio
-async def test_malformed_stream_response_is_rejected_and_clears_override(
+async def test_malformed_stream_response_is_rejected_and_preserves_override(
     hass, tmp_path
 ) -> None:
     """A provider returning no TTSAudioResponse fails inside the wrapper."""
@@ -81,11 +81,11 @@ async def test_malformed_stream_response_is_rejected_and_clears_override(
                 )
             )
 
-    assert entity.persistent_voice_override is None
+    assert entity.persistent_voice_override.voice == "cheerful-gb"
 
 
 @pytest.mark.asyncio
-async def test_non_bytes_stream_chunk_is_rejected_and_clears_override(
+async def test_non_bytes_stream_chunk_is_rejected_and_preserves_override(
     hass, tmp_path
 ) -> None:
     """Invalid stream chunks cannot be forwarded as if they were audio bytes."""
@@ -106,14 +106,13 @@ async def test_non_bytes_stream_chunk_is_rejected_and_clears_override(
         "custom_components.adaptive_tts.tts.get_tts_entity", return_value=source
     ):
         policy = await _set_persistent_override(entity, hass, source)
-        response = await entity.async_stream_tts_audio(
-            TTSAudioRequest(
-                "en-US",
-                {CACHE_POLICY_OPTION: policy},
-                _message_gen(),
-            )
-        )
         with pytest.raises(HomeAssistantError, match="Invalid TTS audio chunk"):
-            _ = [chunk async for chunk in response.data_gen]
+            await entity.async_stream_tts_audio(
+                TTSAudioRequest(
+                    "en-US",
+                    {CACHE_POLICY_OPTION: policy},
+                    _message_gen(),
+                )
+            )
 
-    assert entity.persistent_voice_override is None
+    assert entity.persistent_voice_override.voice == "cheerful-gb"

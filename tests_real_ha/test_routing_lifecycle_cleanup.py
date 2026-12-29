@@ -18,7 +18,7 @@ from custom_components.adaptive_tts.const import (
     DATA_ENTITIES,
     DOMAIN,
 )
-from custom_components.adaptive_tts.routing_entity import RoutedAdaptiveTTSEntity
+from custom_components.adaptive_tts.tts import AdaptiveTTSEntity
 
 
 class RoutingLifecycleProvider(TextToSpeechEntity):
@@ -80,7 +80,7 @@ async def test_routing_checkers_are_released_across_reloads_and_final_unload(
     def provider_lookup(_hass, entity_id):
         return provider if entity_id == provider_entity_id else None
 
-    retired_entities: list[RoutedAdaptiveTTSEntity] = []
+    retired_entities: list[AdaptiveTTSEntity] = []
 
     with patch(
         "custom_components.adaptive_tts.helpers.get_engine_instance",
@@ -91,7 +91,7 @@ async def test_routing_checkers_are_released_across_reloads_and_final_unload(
 
         assert entry.state is ConfigEntryState.LOADED
         entity = hass.data[DOMAIN][DATA_ENTITIES][entry.entry_id]
-        assert isinstance(entity, RoutedAdaptiveTTSEntity)
+        assert isinstance(entity, AdaptiveTTSEntity)
         assert len(entity._conditional_voice_router._rules) == 1
         entity_id = entity.entity_id
         assert entity_id is not None
@@ -110,7 +110,7 @@ async def test_routing_checkers_are_released_across_reloads_and_final_unload(
             assert retired_entities[-1]._conditional_voice_router._rules == []
 
             entity = hass.data[DOMAIN][DATA_ENTITIES][entry.entry_id]
-            assert isinstance(entity, RoutedAdaptiveTTSEntity)
+            assert isinstance(entity, AdaptiveTTSEntity)
             assert entity is not retired_entities[-1]
             assert entity.entity_id == entity_id
             assert len(entity._conditional_voice_router._rules) == 1

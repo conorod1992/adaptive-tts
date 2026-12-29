@@ -10,11 +10,12 @@ from homeassistant.const import CONF_NAME
 from homeassistant.core import callback
 from homeassistant.helpers import selector
 
-from .const import CONF_UNDERLYING_TTS_ENTITY, DOMAIN
+from . import helpers
+from .const import CONF_BACKUP, CONF_UNDERLYING_TTS_ENTITY, DOMAIN
 from .helpers import (
     entry_config,
-    get_tts_entity,
-    is_adaptive_entity,
+    provider_errors,
+    provider_options,
     selectable_tts_entities,
 )
 
@@ -25,9 +26,13 @@ def _provider_selector(hass, default: str | None = None) -> selector.EntitySelec
     excluded = [
         entity_id
         for entity_id in hass.states.async_entity_ids("tts")
-        if is_adaptive_entity(hass, entity_id)
+        if helpers.is_adaptive_entity(hass, entity_id)
     ]
-    if default and default not in entities and not is_adaptive_entity(hass, default):
+    if (
+        default
+        and default not in entities
+        and not helpers.is_adaptive_entity(hass, default)
+    ):
         entities.append(default)
     return selector.EntitySelector(
         selector.EntitySelectorConfig(
@@ -56,12 +61,8 @@ class AdaptiveTTSConfigFlow(ConfigFlow, domain=DOMAIN):
         """Collect the entity name and underlying provider."""
         errors: dict[str, str] = {}
         if user_input is not None:
-            provider_id = user_input[CONF_UNDERLYING_TTS_ENTITY]
-            if is_adaptive_entity(self.hass, provider_id):
-                errors[CONF_UNDERLYING_TTS_ENTITY] = "recursive_provider"
-            elif get_tts_entity(self.hass, provider_id) is None:
-                errors[CONF_UNDERLYING_TTS_ENTITY] = "provider_not_found"
-            else:
+            errors = provider_errors(self.hass, user_input)
+            if not errors:
                 return self.async_create_entry(
                     title=user_input[CONF_NAME], data=user_input
                 )
@@ -72,6 +73,7 @@ class AdaptiveTTSConfigFlow(ConfigFlow, domain=DOMAIN):
                     CONF_NAME, default="Adaptive TTS"
                 ): selector.TextSelector(),
                 vol.Required(CONF_UNDERLYING_TTS_ENTITY): _provider_selector(self.hass),
+                vol.Optional(CONF_BACKUP): _provider_selector(self.hass),
             }
         )
         return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
@@ -82,7 +84,7 @@ class AdaptiveTTSOptionsFlow(OptionsFlow):
 
     def __init__(self, config_entry) -> None:
         """Initialize options flow."""
-        self._config = entry_config(config_entry)
+        self._entry = config_entry
 
     @override
     async def async_step_init(
@@ -90,21 +92,29 @@ class AdaptiveTTSOptionsFlow(OptionsFlow):
     ) -> ConfigFlowResult:
         """Select the underlying provider."""
         errors: dict[str, str] = {}
+        config = entry_config(self._entry)
+        current = config[CONF_UNDERLYING_TTS_ENTITY]
+        backup = config.get(CONF_BACKUP)
         if user_input is not None:
-            provider_id = user_input[CONF_UNDERLYING_TTS_ENTITY]
-            if is_adaptive_entity(self.hass, provider_id):
-                errors[CONF_UNDERLYING_TTS_ENTITY] = "recursive_provider"
-            elif get_tts_entity(self.hass, provider_id) is None:
-                errors[CONF_UNDERLYING_TTS_ENTITY] = "provider_not_found"
-            else:
-                return self.async_create_entry(title="", data=user_input)
+            errors = provider_errors(self.hass, user_input, config)
+            if not errors:
+                changes = dict(user_input)
+                if backup and CONF_BACKUP not in changes:
+                    changes[CONF_BACKUP] = None
+                return self.async_create_entry(
+                    title="",
+                    data=provider_options(self.hass, self._entry.options, changes),
+                )
 
-        current = self._config[CONF_UNDERLYING_TTS_ENTITY]
         schema = vol.Schema(
             {
                 vol.Required(
                     CONF_UNDERLYING_TTS_ENTITY, default=current
-                ): _provider_selector(self.hass, current)
+                ): _provider_selector(self.hass, current),
+                vol.Optional(
+                    CONF_BACKUP,
+                    description={"suggested_value": backup} if backup else {},
+                ): _provider_selector(self.hass, backup),
             }
         )
         return self.async_show_form(step_id="init", data_schema=schema, errors=errors)

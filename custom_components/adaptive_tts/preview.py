@@ -13,8 +13,11 @@ from homeassistant.components.tts.helper import get_engine_instance
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import entity_registry as er
 
-from .const import CACHE_POLICY_OPTION
+from .const import CACHE_POLICY_OPTION, DOMAIN
+from .policy import PreparedPolicy
+from .providers import provider_defaults, usable
 from .tts import AdaptiveTTSEntity
 
 _LOGGER = logging.getLogger(__name__)
@@ -64,13 +67,32 @@ def _engine_info(hass: HomeAssistant, engine_id: str, language: str | None) -> d
     supported_options = read_metadata(
         "supported_options", lambda: list(engine.supported_options or []), []
     )
+    adaptive = isinstance(engine, AdaptiveTTSEntity)
     default_options = read_metadata(
-        "default_options", lambda: dict(engine.default_options or {}), {}
+        "default_options",
+        lambda: (
+            provider_defaults(engine._underlying)
+            if adaptive and engine._underlying
+            else dict(engine.default_options or {})
+        ),
+        {},
     )
+    extra = {}
+    if adaptive:
+        entry_id = engine._entry.entry_id
+        extra = {
+            "config_entry_id": entry_id,
+            "backup_entity_id": engine.provider_ids[1],
+            "primary_available": usable(engine._underlying),
+            "status": engine.status.current,
+            "status_entity": er.async_get(hass).async_get_entity_id(
+                "sensor", DOMAIN, f"{entry_id}_active_voice"
+            ),
+        }
 
     effective_language = language or default_language
     voices = None
-    if available and effective_language:
+    if available and extra.get("primary_available", True) and effective_language:
         try:
             voices = engine.async_get_supported_voices(effective_language)
         except Exception as err:
@@ -85,7 +107,8 @@ def _engine_info(hass: HomeAssistant, engine_id: str, language: str | None) -> d
     return {
         "engine_id": engine_id,
         "name": getattr(engine, "name", None) or engine_id,
-        "is_adaptive": isinstance(engine, AdaptiveTTSEntity),
+        "is_adaptive": adaptive,
+        **extra,
         "underlying_entity_id": (
             engine.underlying_entity_id
             if isinstance(engine, AdaptiveTTSEntity)
@@ -249,6 +272,11 @@ async def create_preview(hass: HomeAssistant, msg: dict[str, Any]) -> dict[str, 
         async for chunk in stream.async_stream_result():
             if chunk:
                 has_audio = True
+        prepared = (stream.options or {}).get(CACHE_POLICY_OPTION)
+        if isinstance(prepared, PreparedPolicy) and prepared.actual:
+            underlying_entity_id = prepared.actual.underlying_entity_id
+            effective_language = prepared.actual.language
+            effective_options = prepared.actual.options
         if not has_audio:
             raise HomeAssistantError("The provider returned no preview audio")
     except asyncio.CancelledError:

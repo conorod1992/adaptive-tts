@@ -11,9 +11,8 @@ from custom_components.adaptive_tts.const import (
     DOMAIN,
     DURATION_NEXT_REQUEST,
     SCOPE_NEXT_REQUEST,
-    SCOPE_ROUTING,
 )
-from custom_components.adaptive_tts.routing_entity import RoutedAdaptiveTTSEntity
+from custom_components.adaptive_tts.tts import AdaptiveTTSEntity
 
 from .test_tts import MockTTS, attach, make_entry
 
@@ -69,7 +68,7 @@ async def test_first_matching_enabled_rule_wins(hass, tmp_path) -> None:
         _rule("second", "Second enabled", "input_boolean.second", "normal"),
     ]
     source = MockTTS()
-    entity = RoutedAdaptiveTTSEntity(_entry(rules))
+    entity = AdaptiveTTSEntity(_entry(rules))
     attach(entity, hass, source)
 
     with patch(
@@ -77,13 +76,9 @@ async def test_first_matching_enabled_rule_wins(hass, tmp_path) -> None:
         return_value=source,
     ):
         await entity.async_load_voice_override(hass)
-        snapshot = entity._current_policy_snapshot()
         resolved = entity.resolve_request("en-US", {})
 
-    assert snapshot.override_scope == SCOPE_ROUTING
-    assert snapshot.voice_override is not None
-    assert snapshot.voice_override.voice == "whisper"
-    assert snapshot.voice_override.token == "first"
+    assert resolved.rule.rule_id == "first"
     assert resolved.options["voice"] == "whisper"
 
     entity._conditional_voice_router.async_unload()
@@ -95,7 +90,7 @@ async def test_manual_next_request_override_beats_routing(hass, tmp_path) -> Non
     hass.config.config_dir = str(tmp_path)
     hass.states.async_set("input_boolean.route", "on")
     source = MockTTS()
-    entity = RoutedAdaptiveTTSEntity(
+    entity = AdaptiveTTSEntity(
         _entry([_rule("route", "Automatic route", "input_boolean.route", "whisper")])
     )
     attach(entity, hass, source)
@@ -120,7 +115,7 @@ async def test_routing_state_is_part_of_cache_policy_snapshot(hass, tmp_path) ->
     """Changing condition state changes HA's cache discriminator and routed voice."""
     hass.config.config_dir = str(tmp_path)
     source = MockTTS()
-    entity = RoutedAdaptiveTTSEntity(
+    entity = AdaptiveTTSEntity(
         _entry([_rule("route", "Conditional", "input_boolean.route", "whisper")])
     )
     attach(entity, hass, source)
@@ -131,12 +126,13 @@ async def test_routing_state_is_part_of_cache_policy_snapshot(hass, tmp_path) ->
     ):
         await entity.async_load_voice_override(hass)
         hass.states.async_set("input_boolean.route", "off")
-        normal_policy = entity.default_options[CACHE_POLICY_OPTION]
+        normal_policy = str(entity.default_options[CACHE_POLICY_OPTION])
         hass.states.async_set("input_boolean.route", "on")
         routed_policy = entity.default_options[CACHE_POLICY_OPTION]
+        routed_key = str(routed_policy)
         resolved = entity.resolve_request("en-US", {CACHE_POLICY_OPTION: routed_policy})
 
-    assert normal_policy != routed_policy
+    assert normal_policy != routed_key
     assert resolved.options["voice"] == "whisper"
     entity._conditional_voice_router.async_unload()
 
@@ -153,7 +149,7 @@ async def test_invalid_matching_voice_falls_through_to_next_rule(
         _rule("valid", "Valid voice", "input_boolean.route", "whisper"),
     ]
     source = MockTTS()
-    entity = RoutedAdaptiveTTSEntity(_entry(rules))
+    entity = AdaptiveTTSEntity(_entry(rules))
     attach(entity, hass, source)
 
     with patch(
@@ -161,10 +157,8 @@ async def test_invalid_matching_voice_falls_through_to_next_rule(
         return_value=source,
     ):
         await entity.async_load_voice_override(hass)
-        snapshot = entity._current_policy_snapshot()
+        resolved = entity.resolve_request("en-US", {})
 
-    assert snapshot.override_scope == SCOPE_ROUTING
-    assert snapshot.voice_override is not None
-    assert snapshot.voice_override.token == "valid"
-    assert snapshot.voice_override.voice == "whisper"
+    assert resolved.rule.rule_id == "valid"
+    assert resolved.options["voice"] == "whisper"
     entity._conditional_voice_router.async_unload()

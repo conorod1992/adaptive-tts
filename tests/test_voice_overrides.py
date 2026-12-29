@@ -16,12 +16,6 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.adaptive_tts.const import (
     CACHE_POLICY_OPTION,
-    CONF_QUIET_END,
-    CONF_QUIET_LANGUAGE,
-    CONF_QUIET_MODE,
-    CONF_QUIET_OPTION,
-    CONF_QUIET_START,
-    CONF_QUIET_VALUE,
     CONF_UNDERLYING_TTS_ENTITY,
     DOMAIN,
     DURATION_NEXT_REQUEST,
@@ -66,18 +60,12 @@ class OverrideTTS(TextToSpeechEntity):
 
 
 def make_entry() -> MockConfigEntry:
-    """Create a quiet-enabled wrapper entry."""
+    """Create a wrapper entry."""
     return MockConfigEntry(
         domain=DOMAIN,
         title="Adaptive TTS",
         data={
             CONF_UNDERLYING_TTS_ENTITY: "tts.source",
-            CONF_QUIET_MODE: True,
-            CONF_QUIET_START: "00:00:00",
-            CONF_QUIET_END: "00:00:00",
-            CONF_QUIET_OPTION: "voice",
-            CONF_QUIET_LANGUAGE: "en-GB",
-            CONF_QUIET_VALUE: "whisper-gb",
         },
     )
 
@@ -90,7 +78,7 @@ def attach(entity: AdaptiveTTSEntity, hass, source: OverrideTTS) -> None:
 
 @pytest.mark.asyncio
 async def test_next_request_override_is_consumed_once(hass) -> None:
-    """A next-request voice wins once, then quiet policy resumes."""
+    """A next-request voice wins once, then the requested language resumes."""
     source = OverrideTTS()
     entity = AdaptiveTTSEntity(make_entry())
     attach(entity, hass, source)
@@ -114,8 +102,8 @@ async def test_next_request_override_is_consumed_once(hass) -> None:
 
         second_policy = entity.default_options[CACHE_POLICY_OPTION]
         second = entity.resolve_request("en-US", {CACHE_POLICY_OPTION: second_policy})
-        assert second.language == "en-GB"
-        assert second.options["voice"] == "whisper-gb"
+        assert second.language == "en-US"
+        assert second.options["voice"] == "normal-us"
 
 
 @pytest.mark.asyncio
@@ -193,8 +181,8 @@ async def test_persistent_override_survives_reload(hass, tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_failed_persistent_override_is_cleared(hass, tmp_path) -> None:
-    """A failed request clears a persistent override so later speech can recover."""
+async def test_failed_request_preserves_persistent_override(hass, tmp_path) -> None:
+    """Transient failures must preserve the voice across recovery and reload."""
     hass.config.config_dir = str(tmp_path)
     entry = make_entry()
     source = OverrideTTS()
@@ -216,24 +204,24 @@ async def test_failed_persistent_override_is_cleared(hass, tmp_path) -> None:
                 "This fails", "en-US", {CACHE_POLICY_OPTION: policy}
             )
 
-        assert entity.persistent_voice_override is None
+        assert entity.persistent_voice_override.voice == "cheerful-gb"
 
         source.fail_generation = False
         resumed_policy = entity.default_options[CACHE_POLICY_OPTION]
         _extension, data = await entity.async_get_tts_audio(
             "This recovers", "en-US", {CACHE_POLICY_OPTION: resumed_policy}
         )
-        assert data == b"whisper-gb"
+        assert data == b"cheerful-gb"
 
         reloaded = AdaptiveTTSEntity(entry)
         attach(reloaded, hass, source)
         await reloaded.async_load_voice_override(hass)
-        assert reloaded.persistent_voice_override is None
+        assert reloaded.persistent_voice_override.voice == "cheerful-gb"
 
 
 @pytest.mark.asyncio
-async def test_no_audio_result_clears_persistent_override(hass, tmp_path) -> None:
-    """A provider's (None, None) failure cannot leave a bad override active."""
+async def test_no_audio_result_preserves_persistent_override(hass, tmp_path) -> None:
+    """A provider's (None, None) failure does not indicate a stale voice."""
     hass.config.config_dir = str(tmp_path)
     entry = make_entry()
     source = OverrideTTS()
@@ -257,11 +245,11 @@ async def test_no_audio_result_clears_persistent_override(hass, tmp_path) -> Non
                 "Silent failure", "en-US", {CACHE_POLICY_OPTION: policy}
             )
 
-    assert entity.persistent_voice_override is None
+    assert entity.persistent_voice_override.voice == "cheerful-gb"
 
 
 @pytest.mark.asyncio
-async def test_empty_stream_clears_persistent_override(hass, tmp_path) -> None:
+async def test_empty_stream_preserves_persistent_override(hass, tmp_path) -> None:
     """A delegated stream ending without audio is treated as a TTS failure."""
     hass.config.config_dir = str(tmp_path)
     entry = make_entry()
@@ -290,21 +278,20 @@ async def test_empty_stream_clears_persistent_override(hass, tmp_path) -> None:
             "en-GB", "cheerful-gb", DURATION_UNTIL_CHANGED
         )
         policy = entity.default_options[CACHE_POLICY_OPTION]
-        response = await entity.async_stream_tts_audio(
-            TTSAudioRequest(
-                "en-US",
-                {CACHE_POLICY_OPTION: policy},
-                message_gen(),
-            )
-        )
         with pytest.raises(HomeAssistantError, match="No TTS audio"):
-            _ = b"".join([chunk async for chunk in response.data_gen])
+            await entity.async_stream_tts_audio(
+                TTSAudioRequest(
+                    "en-US",
+                    {CACHE_POLICY_OPTION: policy},
+                    message_gen(),
+                )
+            )
 
-    assert entity.persistent_voice_override is None
+    assert entity.persistent_voice_override.voice == "cheerful-gb"
 
 
 @pytest.mark.asyncio
-async def test_invalid_persistent_override_is_cleared_during_resolution(
+async def test_invalid_persistent_override_is_suspended_during_resolution(
     hass, tmp_path
 ) -> None:
     """A voice removed by the provider does not poison every later request."""
@@ -332,12 +319,14 @@ async def test_invalid_persistent_override_is_cleared_during_resolution(
 
         source.async_get_supported_voices = get_voices_without_override
 
-        with pytest.raises(HomeAssistantError, match="cheerful-gb"):
-            await entity.async_get_tts_audio(
-                "Removed voice", "en-US", {CACHE_POLICY_OPTION: policy}
-            )
-
-        assert entity.persistent_voice_override is None
+        _, data = await entity.async_get_tts_audio(
+            "Removed voice", "en-US", {CACHE_POLICY_OPTION: policy}
+        )
+        assert data == b"normal-us"
+        assert entity.status.describe()["suspended"]
+        source.async_get_supported_voices = original_get_voices
+        assert entity.resolve_request("en-US", {}).options["voice"] == "cheerful-gb"
+        assert entity.persistent_voice_override.voice == "cheerful-gb"
 
 
 @pytest.mark.asyncio
@@ -351,25 +340,25 @@ async def test_action_override_changes_cache_fingerprint(hass) -> None:
     with patch(
         "custom_components.adaptive_tts.tts.get_tts_entity", return_value=source
     ):
-        baseline = entity.default_options[CACHE_POLICY_OPTION]
+        baseline = str(entity.default_options[CACHE_POLICY_OPTION])
         await entity.async_set_voice_override(
             "en-GB", "cheerful-gb", DURATION_NEXT_REQUEST
         )
         one_shot = entity.default_options[CACHE_POLICY_OPTION]
-        assert one_shot != baseline
+        assert str(one_shot) != baseline
 
         await entity.async_get_tts_audio(
             "Consume override", "en-US", {CACHE_POLICY_OPTION: one_shot}
         )
-        resumed = entity.default_options[CACHE_POLICY_OPTION]
+        resumed = str(entity.default_options[CACHE_POLICY_OPTION])
         assert resumed == baseline
 
         await entity.async_set_voice_override(
             "en-GB", "cheerful-gb", DURATION_UNTIL_CHANGED
         )
-        persistent = entity.default_options[CACHE_POLICY_OPTION]
+        persistent = str(entity.default_options[CACHE_POLICY_OPTION])
         assert persistent != baseline
-        assert persistent != one_shot
+        assert persistent != str(one_shot)
 
 
 @pytest.mark.asyncio
@@ -417,10 +406,10 @@ async def test_concurrent_synthesis_claims_next_request_override_once(hass) -> N
 
     assert sorted((first_result[1], second_result[1])) == [
         b"cheerful-gb",
-        b"whisper-gb",
+        b"normal-us",
     ]
     assert entity.next_voice_override is None
     assert sorted(call[2]["voice"] for call in source.calls) == [
         "cheerful-gb",
-        "whisper-gb",
+        "normal-us",
     ]

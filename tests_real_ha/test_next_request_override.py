@@ -23,7 +23,7 @@ from custom_components.adaptive_tts.const import (
     DURATION_NEXT_REQUEST,
     SERVICE_SET_VOICE_OVERRIDE,
 )
-from custom_components.adaptive_tts.routing_entity import RoutedAdaptiveTTSEntity
+from custom_components.adaptive_tts.tts import AdaptiveTTSEntity
 
 
 class NextRequestProvider(TextToSpeechEntity):
@@ -76,7 +76,7 @@ async def test_next_request_override_is_consumed_by_one_real_ha_tts_request(
 
         assert entry.state is ConfigEntryState.LOADED
         entity = hass.data[DOMAIN][DATA_ENTITIES][entry.entry_id]
-        assert isinstance(entity, RoutedAdaptiveTTSEntity)
+        assert isinstance(entity, AdaptiveTTSEntity)
         assert entity.entity_id is not None
 
         await hass.services.async_call(

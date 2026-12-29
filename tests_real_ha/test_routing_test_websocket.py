@@ -16,7 +16,7 @@ from custom_components.adaptive_tts.const import (
     DATA_ENTITIES,
     DOMAIN,
 )
-from custom_components.adaptive_tts.routing_entity import RoutedAdaptiveTTSEntity
+from custom_components.adaptive_tts.tts import AdaptiveTTSEntity
 
 
 class RoutingTestProvider(TextToSpeechEntity):
@@ -66,7 +66,7 @@ async def test_routing_test_websocket_uses_live_state_without_persisting(
 
         assert entry.state is ConfigEntryState.LOADED
         entity = hass.data[DOMAIN][DATA_ENTITIES][entry.entry_id]
-        assert isinstance(entity, RoutedAdaptiveTTSEntity)
+        assert isinstance(entity, AdaptiveTTSEntity)
 
         rules = [
             {

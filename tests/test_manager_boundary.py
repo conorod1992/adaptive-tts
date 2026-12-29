@@ -15,11 +15,6 @@ from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.adaptive_tts.const import (
-    CONF_QUIET_END,
-    CONF_QUIET_MODE,
-    CONF_QUIET_OPTION,
-    CONF_QUIET_START,
-    CONF_QUIET_VALUE,
     CONF_UNDERLYING_TTS_ENTITY,
     DOMAIN,
 )
@@ -73,11 +68,6 @@ def make_entry(provider: str = "tts.source_a") -> MockConfigEntry:
         title="Adaptive TTS",
         data={
             CONF_UNDERLYING_TTS_ENTITY: provider,
-            CONF_QUIET_MODE: False,
-            CONF_QUIET_START: "23:00:00",
-            CONF_QUIET_END: "07:00:00",
-            CONF_QUIET_OPTION: "voice",
-            CONF_QUIET_VALUE: "",
         },
     )
 
@@ -235,7 +225,7 @@ async def test_preferred_output_hint_stays_manager_owned_after_provider_change(
     assert source_b.calls == []
 
 
-def test_wrapper_contract_is_stable_across_provider_capabilities(hass) -> None:
+def test_wrapper_reports_actual_provider_streaming_capability(hass) -> None:
     """Wrapper routing and output conversion metadata do not vary by provider."""
     source = ManagerTTS(b"source")
     source._attr_supported_options = [
@@ -252,5 +242,5 @@ def test_wrapper_contract_is_stable_across_provider_capabilities(hass) -> None:
     with patch(
         "custom_components.adaptive_tts.tts.get_tts_entity", return_value=source
     ):
-        assert entity.async_supports_streaming_input() is True
+        assert entity.async_supports_streaming_input() is False
         assert entity.supported_options == ["voice"]

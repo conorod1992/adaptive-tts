@@ -18,7 +18,7 @@ from custom_components.adaptive_tts.const import (
     DATA_ENTITIES,
     DOMAIN,
 )
-from custom_components.adaptive_tts.routing_entity import RoutedAdaptiveTTSEntity
+from custom_components.adaptive_tts.tts import AdaptiveTTSEntity
 
 
 class LifecycleTTSProvider(TextToSpeechEntity):
@@ -64,7 +64,7 @@ async def test_config_entry_load_unload_reload_uses_real_ha_platform(hass) -> No
 
         assert entry.state is ConfigEntryState.LOADED
         first_entity = hass.data[DOMAIN][DATA_ENTITIES][entry.entry_id]
-        assert isinstance(first_entity, RoutedAdaptiveTTSEntity)
+        assert isinstance(first_entity, AdaptiveTTSEntity)
         assert first_entity.hass is hass
         assert first_entity.platform is not None
         assert first_entity.entity_id.startswith("tts.")
@@ -92,7 +92,7 @@ async def test_config_entry_load_unload_reload_uses_real_ha_platform(hass) -> No
 
         assert entry.state is ConfigEntryState.LOADED
         reloaded_entity = hass.data[DOMAIN][DATA_ENTITIES][entry.entry_id]
-        assert isinstance(reloaded_entity, RoutedAdaptiveTTSEntity)
+        assert isinstance(reloaded_entity, AdaptiveTTSEntity)
         assert reloaded_entity is not first_entity
         assert reloaded_entity.entity_id == entity_id
         reloaded_state = hass.states.get(entity_id)

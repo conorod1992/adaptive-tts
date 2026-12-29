@@ -3,19 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import secrets
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, override
+from weakref import ref
 
+from homeassistant.components import tts
 from homeassistant.components.tts import (
-    ATTR_PREFERRED_FORMAT,
-    ATTR_PREFERRED_SAMPLE_BYTES,
-    ATTR_PREFERRED_SAMPLE_CHANNELS,
-    ATTR_PREFERRED_SAMPLE_RATE,
     TextToSpeechEntity,
     TTSAudioRequest,
     TTSAudioResponse,
@@ -26,51 +23,40 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
+from .audio import synthesize
 from .const import (
     CACHE_POLICY_OPTION,
-    CONF_QUIET_END,
-    CONF_QUIET_LANGUAGE,
-    CONF_QUIET_MODE,
-    CONF_QUIET_OPTION,
-    CONF_QUIET_START,
-    CONF_QUIET_VALUE,
+    CONF_BACKUP,
     CONF_UNDERLYING_TTS_ENTITY,
     DATA_ENTITIES,
     DOMAIN,
     DURATION_NEXT_REQUEST,
+    DURATION_UNTIL,
     DURATION_UNTIL_CHANGED,
     SCOPE_ALL,
     SCOPE_NEXT_REQUEST,
     SCOPE_PERSISTENT,
 )
-from .helpers import entry_config, get_tts_entity, is_time_in_range
+from .helpers import entry_config, get_tts_entity
+from .policy import PolicySnapshot, PreparedPolicy, ResolvedRequest, VoiceOverride
+from .providers import (
+    PREFERRED_OUTPUT_OPTIONS,
+    backup_request,
+    primary_requests,
+    provider_defaults,
+    usable,
+    validate_voice,
+    voice_catalog,
+)
+from .routing import ConditionalVoiceRouter, language_matches
+from .status import VoiceStatus
 
 _LOGGER = logging.getLogger(__name__)
 _STORAGE_VERSION = 1
-_POLICY_SNAPSHOT_PREFIX = "snapshot-v2:"
-_PREFERRED_OUTPUT_OPTIONS = frozenset(
-    {
-        ATTR_PREFERRED_FORMAT,
-        ATTR_PREFERRED_SAMPLE_RATE,
-        ATTR_PREFERRED_SAMPLE_CHANNELS,
-        ATTR_PREFERRED_SAMPLE_BYTES,
-        # Added to Home Assistant after the oldest supported/tested 2026.8 API.
-        # Use the stable option name so importing Adaptive TTS remains compatible.
-        "preferred_bitrate",
-    }
-)
-
-
-@dataclass(frozen=True, slots=True)
-class VoiceOverride:
-    """An explicit voice override."""
-
-    voice: str
-    language: str | None = None
-    token: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,57 +65,6 @@ class _VoiceOverrideState:
 
     persistent: VoiceOverride | None
     next_request: VoiceOverride | None
-
-
-@dataclass(frozen=True, slots=True)
-class PolicySnapshot:
-    """Policy state captured when Home Assistant prepares a TTS request."""
-
-    underlying_entity_id: str
-    quiet_mode_active: bool
-    quiet_option: str
-    quiet_language: str | None
-    quiet_value: str
-    quiet_cache_epoch: str | None = None
-    override_scope: str | None = None
-    voice_override: VoiceOverride | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ResolvedRequest:
-    """A TTS request after Adaptive TTS policy is applied."""
-
-    underlying_entity_id: str
-    language: str
-    options: dict[str, Any]
-    quiet_mode_active: bool
-    voice_override: VoiceOverride | None = None
-    voice_override_scope: str | None = None
-
-
-def _validate_tts_audio_result(
-    entity_id: str, extension: Any, data: Any
-) -> tuple[str, bytes]:
-    """Validate one-shot audio returned by an underlying provider."""
-    if not extension or not data:
-        raise HomeAssistantError(f"No TTS audio returned by {entity_id}")
-    if not isinstance(extension, str) or not isinstance(data, bytes):
-        raise HomeAssistantError(f"Invalid TTS audio returned by {entity_id}")
-    return extension, data
-
-
-def _validate_stream_response(entity_id: str, response: Any) -> TTSAudioResponse:
-    """Validate the shape of a streaming response before exposing it to HA."""
-    if (
-        not isinstance(response, TTSAudioResponse)
-        or not isinstance(response.extension, str)
-        or not response.extension
-        or not hasattr(response.data_gen, "__aiter__")
-    ):
-        raise HomeAssistantError(
-            f"Invalid streaming TTS response returned by {entity_id}"
-        )
-    return response
 
 
 def _voice_override_store(
@@ -184,20 +119,23 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
     def __init__(self, entry: ConfigEntry) -> None:
         """Initialize the entity."""
         self._entry = entry
+        self._last_capabilities: dict[str, Any] = {}
         self._attr_name = entry.title
         self._attr_unique_id = entry.entry_id
         self._persistent_voice_override: VoiceOverride | None = None
         self._next_voice_override: VoiceOverride | None = None
         self._override_store: Store[dict[str, str | None]] | None = None
         self._override_lock = asyncio.Lock()
-        # Quiet fallback can happen only after Home Assistant has already
-        # formed its cache key. Rotate this runtime epoch whenever that
-        # happens so fallback audio cannot be reused after policy recovery.
-        # A fresh epoch after restart also isolates old disk-cache entries.
-        self._quiet_cache_epoch = secrets.token_hex(8)
+        self._conditional_voice_router = ConditionalVoiceRouter(entry)
+        self._cache_epoch = secrets.token_hex(12)
+        self._cancel_expiry = None
+        self.retired = False
+        self.status = VoiceStatus(self, entry)
+        self.async_on_remove(self._retire)
 
     async def async_load_voice_override(self, hass: HomeAssistant) -> None:
         """Load a valid persistent voice override without blocking entity setup."""
+        await self._conditional_voice_router.async_setup(hass)
         self._override_store = _voice_override_store(hass, self._entry)
         self._persistent_voice_override = None
         try:
@@ -239,8 +177,21 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
             await self._async_discard_stored_voice_override("malformed fields")
             return
 
-        current_provider = self.underlying_entity_id
-        if stored_provider and stored_provider != current_provider:
+        until = None
+        if stored.get("until") is not None:
+            value = stored["until"]
+            until = dt_util.parse_datetime(value) if isinstance(value, str) else None
+            if until is None or until.tzinfo is None or until <= dt_util.utcnow():
+                await self._async_discard_stored_voice_override(
+                    "expired or invalid deadline"
+                )
+                return
+
+        current_provider = self._provider_key
+        if stored_provider and stored_provider not in (
+            current_provider,
+            self.underlying_entity_id,
+        ):
             _LOGGER.info(
                 "Discarding persistent voice override for old TTS provider %s; "
                 "Adaptive TTS now wraps %s",
@@ -255,16 +206,12 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
             voice=voice,
             language=(language or None),
             token=effective_token,
+            until=until,
         )
-        if not token or not stored_provider:
+        if not token or stored_provider != current_provider:
             try:
-                await self._override_store.async_save(
-                    {
-                        "underlying_entity_id": current_provider,
-                        "language": self._persistent_voice_override.language,
-                        "voice": self._persistent_voice_override.voice,
-                        "token": effective_token,
-                    }
+                await self._async_write_persistent_voice_override_locked(
+                    self._persistent_voice_override
                 )
             except Exception as err:
                 _LOGGER.warning(
@@ -300,7 +247,10 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
     @property
     def persistent_voice_override(self) -> VoiceOverride | None:
         """Return the currently persistent voice override."""
-        return self._persistent_voice_override
+        current = self._persistent_voice_override
+        if current and current.until and current.until <= dt_util.utcnow():
+            return None
+        return current
 
     @property
     def next_voice_override(self) -> VoiceOverride | None:
@@ -330,304 +280,195 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
         return self._underlying_for_entity_id(self.underlying_entity_id)
 
     @property
+    def provider_ids(self) -> tuple[str, str | None]:
+        return self.underlying_entity_id, self._config.get(CONF_BACKUP) or None
+
+    @property
+    def _provider_key(self) -> str:
+        """A registry ID survives an entity rename."""
+        return (
+            self._config.get(f"{CONF_UNDERLYING_TTS_ENTITY}_registry_id")
+            or self.underlying_entity_id
+        )
+
+    @property
+    def backup(self) -> TextToSpeechEntity | None:
+        if backup_id := self.provider_ids[1]:
+            return self._underlying_for_entity_id(backup_id)
+        return None
+
+    @property
     @override
     def available(self) -> bool:
-        """Return whether the underlying entity is available."""
-        underlying = self._underlying
-        return underlying is not None and underlying.available
+        return usable(self._underlying) or usable(self.backup)
+
+    def _capability(self, name: str, default: Any) -> Any:
+        """Keep the caller's primary contract during a temporary outage.
+
+        Core checks languages and options before invoking synthesis. A local
+        backup may speak a different English locale and have no voice option.
+        """
+        provider = self._underlying
+        if usable(provider):
+            try:
+                value = getattr(provider, name)
+                if isinstance(value, list):
+                    value = list(value)
+                self._last_capabilities[name] = value
+                return value
+            except Exception:
+                _LOGGER.debug("Could not read primary %s", name, exc_info=True)
+        backup = self.backup
+        if not usable(backup):
+            return default
+        if name in self._last_capabilities:
+            return self._last_capabilities[name]
+        for source in (provider, backup):
+            if source is not None:
+                try:
+                    return getattr(source, name)
+                except Exception:
+                    _LOGGER.debug("Could not read %s", name, exc_info=True)
+        return default
 
     @property
     @override
     def default_language(self) -> str:
-        """Expose the underlying entity's default language."""
-        return self._underlying.default_language if self._underlying else ""
+        return self._capability("default_language", "") or ""
 
     @property
     @override
     def supported_languages(self) -> list[str]:
-        """Expose the underlying entity's supported languages."""
-        return list(self._underlying.supported_languages) if self._underlying else []
+        languages = list(self._capability("supported_languages", []) or [])
+        if "supported_languages" not in self._last_capabilities and usable(self.backup):
+            # A cold start may precede the primary integration. Preserve matching
+            # Assist locales without claiming support for unrelated languages.
+            from homeassistant.components import assist_pipeline
+
+            if self.entity_id and assist_pipeline.DOMAIN in self.hass.config.components:
+                for pipeline in assist_pipeline.async_get_pipelines(self.hass):
+                    locale = pipeline.tts_language
+                    if (
+                        pipeline.tts_engine == self.entity_id
+                        and locale
+                        and locale not in languages
+                        and any(
+                            language_matches(
+                                lang.replace("_", "-").split("-")[0], locale
+                            )
+                            for lang in languages
+                        )
+                    ):
+                        languages.append(locale)
+        return languages
 
     @property
     @override
     def supported_options(self) -> list[str] | None:
-        """Expose provider options while leaving output conversion to Home Assistant."""
-        underlying = self._underlying
-        if underlying is None:
-            return None
-        supported_options = underlying.supported_options
-        if supported_options is None:
+        options = self._capability("supported_options", None)
+        if "supported_options" not in self._last_capabilities and usable(self.backup):
+            # Ignore a pipeline's primary voice when falling back on a cold start.
+            options = list(dict.fromkeys([*(options or []), "voice"]))
+        if options is None:
             return None
         return [
-            option
-            for option in supported_options
-            if option not in _PREFERRED_OUTPUT_OPTIONS
+            name
+            for name in options
+            if name not in PREFERRED_OUTPUT_OPTIONS and name != CACHE_POLICY_OPTION
         ]
 
     @property
     @override
-    def default_options(self) -> Mapping[str, Any] | None:
-        """Expose provider defaults plus a wrapper-only cache discriminator."""
-        options = (
-            dict(self._underlying.default_options or {}) if self._underlying else {}
-        )
-        options[CACHE_POLICY_OPTION] = self._policy_cache_value()
-        return options
-
-    def _current_policy_snapshot(self, now: datetime | None = None) -> PolicySnapshot:
-        """Capture the effective policy for a newly prepared TTS request."""
-        config = self._config
-        quiet_mode_active = self.is_quiet_mode_active(now)
-        override_scope: str | None = None
-        voice_override: VoiceOverride | None = None
-        if self._next_voice_override is not None:
-            override_scope = SCOPE_NEXT_REQUEST
-            voice_override = self._next_voice_override
-        elif self._persistent_voice_override is not None:
-            override_scope = SCOPE_PERSISTENT
-            voice_override = self._persistent_voice_override
-
-        return PolicySnapshot(
-            underlying_entity_id=config[CONF_UNDERLYING_TTS_ENTITY],
-            quiet_mode_active=quiet_mode_active,
-            quiet_option=config[CONF_QUIET_OPTION],
-            quiet_language=config.get(CONF_QUIET_LANGUAGE),
-            quiet_value=config[CONF_QUIET_VALUE],
-            quiet_cache_epoch=(self._quiet_cache_epoch if quiet_mode_active else None),
-            override_scope=override_scope,
-            voice_override=voice_override,
-        )
-
-    @staticmethod
-    def _encode_policy_snapshot(snapshot: PolicySnapshot) -> str:
-        """Serialize a policy snapshot into Home Assistant's TTS cache options."""
-        override = snapshot.voice_override
-        payload: dict[str, Any] = {
-            "underlying": snapshot.underlying_entity_id,
-            "quiet": snapshot.quiet_mode_active,
-            "quiet_option": snapshot.quiet_option,
-            "quiet_language": snapshot.quiet_language,
-            "quiet_value": snapshot.quiet_value,
-            "quiet_epoch": snapshot.quiet_cache_epoch,
-            "override": None,
-            # A one-shot override must not let two separately prepared streams
-            # share the same HA cache entry before either one consumes it.
-            "request": (
-                secrets.token_hex(8)
-                if snapshot.override_scope == SCOPE_NEXT_REQUEST
-                else None
-            ),
+    def default_options(self) -> Mapping[str, Any]:
+        # Merge provider defaults at resolution time so an explicit voice can
+        # be distinguished even if it is identical to the provider default.
+        return {
+            CACHE_POLICY_OPTION: PreparedPolicy(
+                ref(self), self._current_policy_snapshot()
+            )
         }
-        if override is not None and snapshot.override_scope is not None:
-            payload["override"] = {
-                "scope": snapshot.override_scope,
-                "language": override.language,
-                "voice": override.voice,
-                "token": override.token,
-            }
-        return _POLICY_SNAPSHOT_PREFIX + json.dumps(
-            payload, sort_keys=True, separators=(",", ":")
-        )
-
-    @staticmethod
-    def _decode_policy_snapshot(value: str) -> PolicySnapshot:
-        """Decode and validate a versioned policy snapshot."""
-        try:
-            payload = json.loads(value.removeprefix(_POLICY_SNAPSHOT_PREFIX))
-        except (TypeError, ValueError) as err:
-            raise HomeAssistantError("Invalid Adaptive TTS policy snapshot") from err
-
-        if not isinstance(payload, dict):
-            raise HomeAssistantError("Invalid Adaptive TTS policy snapshot")
-
-        underlying = payload.get("underlying")
-        quiet = payload.get("quiet")
-        quiet_option = payload.get("quiet_option")
-        quiet_language = payload.get("quiet_language")
-        quiet_value = payload.get("quiet_value")
-        quiet_cache_epoch = payload.get("quiet_epoch")
-        if (
-            not isinstance(underlying, str)
-            or not isinstance(quiet, bool)
-            or not isinstance(quiet_option, str)
-            or not isinstance(quiet_value, str)
-            or not (quiet_language is None or isinstance(quiet_language, str))
-            or not (
-                quiet_cache_epoch is None
-                or (isinstance(quiet_cache_epoch, str) and quiet_cache_epoch)
-            )
-        ):
-            raise HomeAssistantError("Invalid Adaptive TTS policy snapshot")
-
-        override_scope: str | None = None
-        voice_override: VoiceOverride | None = None
-        override = payload.get("override")
-        if override is not None:
-            if not isinstance(override, dict):
-                raise HomeAssistantError("Invalid Adaptive TTS policy snapshot")
-            override_scope = override.get("scope")
-            override_language = override.get("language")
-            override_voice = override.get("voice")
-            override_token = override.get("token")
-            if (
-                override_scope not in (SCOPE_NEXT_REQUEST, SCOPE_PERSISTENT)
-                or not isinstance(override_voice, str)
-                or not override_voice
-                or not (override_language is None or isinstance(override_language, str))
-                or not isinstance(override_token, str)
-                or not override_token
-            ):
-                raise HomeAssistantError("Invalid Adaptive TTS policy snapshot")
-            voice_override = VoiceOverride(
-                voice=override_voice,
-                language=override_language,
-                token=override_token,
-            )
-
-        return PolicySnapshot(
-            underlying_entity_id=underlying,
-            quiet_mode_active=quiet,
-            quiet_option=quiet_option,
-            quiet_language=quiet_language,
-            quiet_value=quiet_value,
-            quiet_cache_epoch=quiet_cache_epoch,
-            override_scope=override_scope,
-            voice_override=voice_override,
-        )
-
-    def _legacy_policy_snapshot(
-        self, value: str, now: datetime | None = None
-    ) -> PolicySnapshot:
-        """Interpret cache markers produced before snapshot-v2."""
-        config = self._config
-        quiet_active = self.is_quiet_mode_active(now)
-        override_scope: str | None = None
-        voice_override: VoiceOverride | None = None
-
-        if "|" in value:
-            parts = value.split("|", 2)
-            if len(parts) != 3:
-                raise HomeAssistantError("Invalid Adaptive TTS policy snapshot")
-            state, marker, _digest = parts
-            quiet_active = state == "quiet"
-            if marker.startswith("next:"):
-                token = marker.partition(":")[2]
-                pending = self._next_voice_override
-                if pending is not None and pending.token == token:
-                    override_scope = SCOPE_NEXT_REQUEST
-                    voice_override = pending
-            elif marker == "persistent" and self._persistent_voice_override is not None:
-                override_scope = SCOPE_PERSISTENT
-                voice_override = self._persistent_voice_override
-        else:
-            quiet_active = value.startswith("quiet:")
-
-        return PolicySnapshot(
-            underlying_entity_id=config[CONF_UNDERLYING_TTS_ENTITY],
-            quiet_mode_active=quiet_active,
-            quiet_option=config[CONF_QUIET_OPTION],
-            quiet_language=config.get(CONF_QUIET_LANGUAGE),
-            quiet_value=config[CONF_QUIET_VALUE],
-            override_scope=override_scope,
-            voice_override=voice_override,
-        )
-
-    def _policy_snapshot_from_options(
-        self,
-        options: Mapping[str, Any] | None,
-        *,
-        now: datetime | None = None,
-    ) -> PolicySnapshot:
-        """Return the policy captured in manager-processed options."""
-        cache_value = (options or {}).get(CACHE_POLICY_OPTION)
-        if cache_value is None:
-            return self._current_policy_snapshot(now)
-        if not isinstance(cache_value, str):
-            raise HomeAssistantError("Invalid Adaptive TTS policy snapshot")
-        if cache_value.startswith(_POLICY_SNAPSHOT_PREFIX):
-            return self._decode_policy_snapshot(cache_value)
-        return self._legacy_policy_snapshot(cache_value, now)
-
-    def _policy_cache_value(self) -> str:
-        """Return a self-contained snapshot used in Home Assistant's cache key."""
-        return self._encode_policy_snapshot(self._current_policy_snapshot())
 
     @callback
     @override
     def async_get_supported_voices(self, language: str) -> list[Voice] | None:
-        """Expose the underlying entity's voices for a language."""
-        if (underlying := self._underlying) is None:
-            return None
-        return underlying.async_get_supported_voices(language)
+        provider = self._underlying
+        return (
+            provider.async_get_supported_voices(language) if usable(provider) else None
+        )
 
     @callback
     @override
     def async_supports_streaming_input(self) -> bool:
-        """Return whether Adaptive TTS can accept streaming text input."""
-        return True
-
-    def is_quiet_mode_active(self, now: datetime | None = None) -> bool:
-        """Return whether the configured quiet policy is active."""
-        config = self._config
-        if not config[CONF_QUIET_MODE]:
+        provider = self._underlying
+        if not usable(provider):
+            provider = self.backup
+        try:
+            return bool(provider and provider.async_supports_streaming_input())
+        except Exception:
             return False
-        return is_time_in_range(
-            now or dt_util.now(),
-            config[CONF_QUIET_START],
-            config[CONF_QUIET_END],
+
+    def _current_policy_snapshot(self) -> PolicySnapshot:
+        primary_id, backup_id = self.provider_ids
+        primary = self._underlying
+        available = usable(primary)
+        defaults = {}
+        if available:
+            try:
+                defaults = provider_defaults(primary)
+            except Exception:
+                if not backup_id:
+                    raise
+                available = False
+        override = self.next_voice_override or self.persistent_voice_override
+        scope = None
+        if override:
+            scope = SCOPE_NEXT_REQUEST if self.next_voice_override else SCOPE_PERSISTENT
+        routes = tuple(self._conditional_voice_router.matching_voices())
+        return PolicySnapshot(
+            primary_id,
+            backup_id,
+            defaults,
+            routes,
+            scope,
+            override,
+            self._cache_epoch if routes or backup_id or override else None,
+            available,
         )
+
+    def cache_catalog(self, policy: PolicySnapshot) -> tuple:
+        """Fingerprint changing capabilities only for requests using HA's cache."""
+        if self.retired:
+            return ("retired",)
+        if policy.available:
+            if not (
+                provider := self._underlying_for_entity_id(policy.underlying_entity_id)
+            ):
+                return ("unavailable",)
+            try:
+                return voice_catalog(provider, policy)
+            except Exception:
+                return ("unknown",)
+        if policy.backup and (backup := self._underlying_for_entity_id(policy.backup)):
+            try:
+                return (provider_defaults(backup), list(backup.supported_languages))
+            except Exception:
+                return ("unknown",)
+        return ()
+
+    def _snapshot(self, options: Mapping[str, Any] | None) -> PolicySnapshot:
+        prepared = (options or {}).get(CACHE_POLICY_OPTION)
+        if prepared is None:
+            return self._current_policy_snapshot()
+        if not isinstance(prepared, PreparedPolicy):
+            raise HomeAssistantError("Invalid Adaptive TTS policy snapshot")
+        return prepared.bind()
 
     def validate_voice_override(
         self, language: str | None, voice: str
     ) -> VoiceOverride:
-        """Validate an explicit voice override against the wrapped provider."""
-        if not isinstance(voice, str) or not voice.strip():
-            raise HomeAssistantError("Voice override must not be empty")
-        voice = voice.strip()
-        if language is not None:
-            if not isinstance(language, str) or not language.strip():
-                raise HomeAssistantError("Voice override language must not be empty")
-            language = language.strip()
-
-        underlying = self._underlying
-        if underlying is None:
-            raise HomeAssistantError(
-                f"Underlying TTS entity {self.underlying_entity_id} is unavailable"
-            )
-        try:
-            available = underlying.available
-            supported_options = underlying.supported_options or []
-            supported_languages = list(underlying.supported_languages)
-            voices = (
-                underlying.async_get_supported_voices(language)
-                if language is not None
-                else None
-            )
-        except Exception as err:
-            raise HomeAssistantError(
-                "Could not read TTS provider metadata from "
-                f"{self.underlying_entity_id}: {err}"
-            ) from err
-        if not available:
-            raise HomeAssistantError(
-                f"Underlying TTS entity {self.underlying_entity_id} is unavailable"
-            )
-        if "voice" not in supported_options:
-            raise HomeAssistantError(
-                f"{self.underlying_entity_id} does not support voice overrides"
-            )
-        if language is not None:
-            if language not in supported_languages:
-                raise HomeAssistantError(
-                    f"Language '{language}' is not supported by "
-                    f"{self.underlying_entity_id}"
-                )
-            if voices is not None and voice not in {item.voice_id for item in voices}:
-                raise HomeAssistantError(
-                    f"Voice '{voice}' is not supported by "
-                    f"{self.underlying_entity_id} for {language}"
-                )
-        return VoiceOverride(voice=voice, language=language)
+        return validate_voice(
+            self._underlying, self.underlying_entity_id, language, voice
+        )
 
     def _voice_override_state(self) -> _VoiceOverrideState:
         """Capture exact override state while the override lock is held."""
@@ -637,7 +478,7 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
         )
 
     def _voice_override_state_with_set(
-        self, override: VoiceOverride, duration: str
+        self, override: VoiceOverride, duration: str, until: datetime | None = None
     ) -> _VoiceOverrideState:
         """Build desired Set state without publishing it yet."""
         current = self._voice_override_state()
@@ -650,12 +491,20 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
                     token=secrets.token_hex(8),
                 ),
             )
+        if duration == DURATION_UNTIL:
+            if not until or until.tzinfo is None or until <= dt_util.utcnow():
+                raise HomeAssistantError("Choose a future expiration date and time")
+        elif duration != DURATION_UNTIL_CHANGED or until is not None:
+            raise HomeAssistantError("Invalid override duration or expiration")
+        existing = current.persistent
+        if existing and (existing.voice, existing.language, existing.until) == (
+            override.voice,
+            override.language,
+            until,
+        ):
+            return current
         return _VoiceOverrideState(
-            persistent=VoiceOverride(
-                voice=override.voice,
-                language=override.language,
-                token=secrets.token_hex(8),
-            ),
+            persistent=replace(override, token=secrets.token_hex(8), until=until),
             next_request=current.next_request,
         )
 
@@ -687,7 +536,8 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
             )
         await self._override_store.async_save(
             {
-                "underlying_entity_id": self.underlying_entity_id,
+                "underlying_entity_id": self._provider_key,
+                **({"until": override.until.isoformat()} if override.until else {}),
                 "language": override.language,
                 "voice": override.voice,
                 "token": override.token,
@@ -698,18 +548,28 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
         """Publish a fully prepared override state without awaiting."""
         self._persistent_voice_override = state.persistent
         self._next_voice_override = state.next_request
+        self._schedule_expiry()
+        self.status.refresh()
 
     async def async_set_voice_override(
-        self, language: str | None, voice: str, duration: str
+        self,
+        language: str | None,
+        voice: str,
+        duration: str,
+        until: datetime | None = None,
     ) -> None:
         """Set a one-shot or persistent voice override."""
         override = self.validate_voice_override(language, voice)
-        if duration not in (DURATION_NEXT_REQUEST, DURATION_UNTIL_CHANGED):
+        if duration not in (
+            DURATION_NEXT_REQUEST,
+            DURATION_UNTIL_CHANGED,
+            DURATION_UNTIL,
+        ):
             raise HomeAssistantError(f"Unsupported voice override duration: {duration}")
 
         async with self._override_lock:
             original = self._voice_override_state()
-            desired = self._voice_override_state_with_set(override, duration)
+            desired = self._voice_override_state_with_set(override, duration, until)
             if original.persistent != desired.persistent:
                 await self._async_write_persistent_voice_override_locked(
                     desired.persistent
@@ -730,500 +590,190 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
                 )
             self._apply_voice_override_state_locked(desired)
 
-    def _invalidate_quiet_cache_epoch(self, snapshot: PolicySnapshot) -> None:
-        """Keep degraded quiet audio out of future recovered cache entries."""
-        if (
-            snapshot.quiet_cache_epoch is None
-            or snapshot.quiet_cache_epoch == self._quiet_cache_epoch
-        ):
-            self._quiet_cache_epoch = secrets.token_hex(8)
-
-    def _override_from_snapshot(self, snapshot: PolicySnapshot) -> VoiceOverride | None:
-        """Return the explicit override captured for this request."""
-        override = snapshot.voice_override
-        if override is None:
-            return None
-        if snapshot.override_scope == SCOPE_NEXT_REQUEST:
-            pending = self._next_voice_override
-            if pending is not None and pending.token == override.token:
-                return override
-            return None
-        if snapshot.override_scope == SCOPE_PERSISTENT:
-            return override
-        return None
-
-    def _clear_matching_next_voice_override(
-        self, override: VoiceOverride | None
-    ) -> None:
-        """Clear a matching one-shot override while the override lock is held."""
-        if override is None or override.token is None:
-            return
-        pending = self._next_voice_override
-        if pending is not None and pending.token == override.token:
-            self._next_voice_override = None
-
-    async def _async_consume_next_voice_override(
-        self, override: VoiceOverride | None, scope: str | None
-    ) -> None:
-        """Consume a matching one-shot override when synthesis actually starts."""
-        if scope != SCOPE_NEXT_REQUEST:
-            return
-        async with self._override_lock:
-            self._clear_matching_next_voice_override(override)
-
-    async def _async_clear_failed_voice_override(
-        self, override: VoiceOverride | None, scope: str | None
-    ) -> None:
-        """Clear an explicit override after a request using it fails."""
-        if override is None:
-            return
-        if scope == SCOPE_NEXT_REQUEST:
-            await self._async_consume_next_voice_override(override, scope)
-            return
-        if scope != SCOPE_PERSISTENT:
+    def _schedule_expiry(self) -> None:
+        if self._cancel_expiry:
+            self._cancel_expiry()
+            self._cancel_expiry = None
+        current = self._persistent_voice_override
+        if not current or not current.until or self.retired or not self.hass:
             return
 
-        async with self._override_lock:
-            persistent = self._persistent_voice_override
-            if persistent is None or persistent.token != override.token:
-                return
-            if self._override_store is not None:
+        async def expire(_now) -> None:
+            async with self._override_lock:
+                if self._persistent_voice_override is not current or self.retired:
+                    return
+                self._persistent_voice_override = None
+                self._cancel_expiry = None
+                self.status.refresh()
                 try:
-                    await self._override_store.async_remove()
-                except Exception as err:
-                    _LOGGER.error(
-                        "Failed to remove invalid persistent voice override "
-                        "from storage: %s",
-                        err,
+                    await self._async_write_persistent_voice_override_locked(None)
+                except Exception:
+                    # Even if the disk is unavailable the timestamp is checked at load.
+                    _LOGGER.warning(
+                        "Could not remove expired override for %s", self._entry.entry_id
                     )
-                    try:
-                        await self._override_store.async_save({})
-                    except Exception as save_err:
-                        _LOGGER.error(
-                            "Failed to neutralize invalid persistent voice "
-                            "override storage: %s",
-                            save_err,
-                        )
-            self._persistent_voice_override = None
-        _LOGGER.warning(
-            "Cleared persistent voice override %s for %s after TTS generation failed",
-            override.voice,
-            self.underlying_entity_id,
+
+        self._cancel_expiry = async_track_point_in_utc_time(
+            self.hass, expire, current.until
         )
 
-    def _resolve_request_with_snapshot(
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self._schedule_expiry()
+        self.refresh_capabilities()
+        await self.status.start()
+
+    @callback
+    def refresh_capabilities(self) -> None:
+        """Remember the contract even if the primary fails before first speech."""
+        for name in ("default_language", "supported_languages", "supported_options"):
+            self._capability(name, None)
+
+    async def async_update_routing(self) -> None:
+        """Compile a replacement before retiring the previous policy."""
+        router = ConditionalVoiceRouter(self._entry)
+        try:
+            await router.async_setup(self.hass)
+            if self.retired:
+                return
+            self.status.stop()
+            self._conditional_voice_router.async_unload()
+            self._conditional_voice_router = router
+            await self.status.start()
+        finally:
+            if self._conditional_voice_router is not router:
+                router.async_unload()
+
+    def _retire(self) -> None:
+        self.retired = True
+        if self._cancel_expiry:
+            self._cancel_expiry()
+        self.status.stop()
+        self._conditional_voice_router.async_unload()
+
+    def _attempts(
         self,
+        snapshot: PolicySnapshot,
         language: str | None,
         options: Mapping[str, Any] | None,
-        snapshot: PolicySnapshot,
-    ) -> ResolvedRequest:
-        """Validate and apply a previously captured Adaptive TTS policy."""
-        underlying = self._underlying_for_entity_id(snapshot.underlying_entity_id)
-        if underlying is None:
-            _LOGGER.error(
-                "Underlying TTS entity %s is missing, unavailable, or recursive",
-                snapshot.underlying_entity_id,
-            )
+    ) -> Iterator[ResolvedRequest]:
+        primary = self._underlying_for_entity_id(snapshot.underlying_entity_id)
+        locale = language or self.default_language
+        if snapshot.available and usable(primary):
+            try:
+                yield from primary_requests(primary, snapshot, locale, options or {})
+            except Exception as err:
+                if not snapshot.backup:
+                    if isinstance(err, HomeAssistantError):
+                        raise
+                    raise HomeAssistantError(
+                        "Could not read TTS provider metadata"
+                    ) from err
+        elif not snapshot.backup:
             raise HomeAssistantError(
                 f"Underlying TTS entity {snapshot.underlying_entity_id} "
                 "is not available"
             )
-        try:
-            available = underlying.available
-            default_language = underlying.default_language
-            supported_languages = list(underlying.supported_languages)
-            default_options = dict(underlying.default_options or {})
-        except Exception as err:
-            raise HomeAssistantError(
-                f"Could not read TTS provider metadata from "
-                f"{snapshot.underlying_entity_id}: {err}"
-            ) from err
-        if not available:
-            _LOGGER.error(
-                "Underlying TTS entity %s is unavailable",
-                snapshot.underlying_entity_id,
-            )
-            raise HomeAssistantError(
-                f"Underlying TTS entity {snapshot.underlying_entity_id} is unavailable"
-            )
-
-        incoming_options = dict(options or {})
-        incoming_options.pop(CACHE_POLICY_OPTION, None)
-        explicit_override = self._override_from_snapshot(snapshot)
-        quiet_active = snapshot.quiet_mode_active
-        normal_language = language or default_language
-        effective_language = normal_language
-
-        if explicit_override and explicit_override.language:
-            effective_language = explicit_override.language
-        elif quiet_active and snapshot.quiet_option == "voice":
-            quiet_language = snapshot.quiet_language or normal_language
-            if quiet_language in supported_languages:
-                effective_language = quiet_language
-            else:
-                _LOGGER.warning(
-                    "Ignoring quiet-hours voice policy for %s because language %s "
-                    "is no longer supported; using normal TTS settings",
-                    snapshot.underlying_entity_id,
-                    quiet_language,
-                )
-                quiet_active = False
-
-        if effective_language not in supported_languages:
-            _LOGGER.error(
-                "Underlying TTS entity %s does not support language %s",
-                snapshot.underlying_entity_id,
-                effective_language,
-            )
-            raise HomeAssistantError(
-                f"Language '{effective_language}' is not supported by "
-                f"{snapshot.underlying_entity_id}"
-            )
-
-        effective_options = dict(default_options)
-        effective_options.update(incoming_options)
-        if quiet_active:
-            option_name = snapshot.quiet_option
-            option_value = snapshot.quiet_value
-
-            # A user-requested voice override intentionally supersedes a
-            # quiet voice, so only validate/apply quiet policy that would
-            # actually affect this request.
-            if not (option_name == "voice" and explicit_override is not None):
-                try:
-                    supported_options = underlying.supported_options or []
-                except Exception as err:
-                    _LOGGER.warning(
-                        "Ignoring quiet-hours policy for %s because provider "
-                        "option metadata failed: %s",
-                        snapshot.underlying_entity_id,
-                        err,
-                    )
-                    quiet_active = False
-                else:
-                    if option_name not in supported_options:
-                        _LOGGER.warning(
-                            "Ignoring quiet-hours option %s for %s because it is "
-                            "no longer supported; using normal TTS settings",
-                            option_name,
-                            snapshot.underlying_entity_id,
-                        )
-                        quiet_active = False
-                    elif option_name == "voice":
-                        try:
-                            voices = underlying.async_get_supported_voices(
-                                effective_language
-                            )
-                        except Exception as err:
-                            _LOGGER.warning(
-                                "Ignoring quiet-hours voice policy for %s because "
-                                "voice metadata failed: %s",
-                                snapshot.underlying_entity_id,
-                                err,
-                            )
-                            quiet_active = False
-                        else:
-                            if voices is not None and option_value not in {
-                                voice.voice_id for voice in voices
-                            }:
-                                _LOGGER.warning(
-                                    "Ignoring quiet-hours voice %s for %s/%s because "
-                                    "it is no longer supported; using normal TTS "
-                                    "settings",
-                                    option_value,
-                                    snapshot.underlying_entity_id,
-                                    effective_language,
-                                )
-                                quiet_active = False
-                            else:
-                                effective_options[option_name] = option_value
-                    else:
-                        effective_options[option_name] = option_value
-
-            if (
-                not quiet_active
-                and option_name == "voice"
-                and explicit_override is None
-            ):
-                effective_language = normal_language
-                if effective_language not in supported_languages:
-                    _LOGGER.error(
-                        "Underlying TTS entity %s does not support language %s",
-                        snapshot.underlying_entity_id,
-                        effective_language,
-                    )
-                    raise HomeAssistantError(
-                        f"Language '{effective_language}' is not supported by "
-                        f"{snapshot.underlying_entity_id}"
-                    )
-
-        if snapshot.quiet_mode_active and not quiet_active:
-            self._invalidate_quiet_cache_epoch(snapshot)
-
-        if explicit_override is not None:
-            try:
-                supported_options = underlying.supported_options or []
-                voices = underlying.async_get_supported_voices(effective_language)
-            except Exception as err:
-                raise HomeAssistantError(
-                    f"Could not read TTS provider metadata from "
-                    f"{snapshot.underlying_entity_id}: {err}"
-                ) from err
-            if "voice" not in supported_options:
-                raise HomeAssistantError(
-                    f"{snapshot.underlying_entity_id} does not support voice overrides"
-                )
-            if voices is not None and explicit_override.voice not in {
-                voice.voice_id for voice in voices
-            }:
-                raise HomeAssistantError(
-                    f"Voice '{explicit_override.voice}' is not supported by "
-                    f"{snapshot.underlying_entity_id} for {effective_language}"
-                )
-            effective_options["voice"] = explicit_override.voice
-
-        return ResolvedRequest(
-            underlying_entity_id=snapshot.underlying_entity_id,
-            language=effective_language,
-            options=effective_options,
-            quiet_mode_active=quiet_active,
-            voice_override=explicit_override,
-            voice_override_scope=(
-                snapshot.override_scope if explicit_override is not None else None
-            ),
-        )
+        if snapshot.backup:
+            backup = self._underlying_for_entity_id(snapshot.backup)
+            if usable(backup):
+                yield backup_request(backup, snapshot.backup, locale)
 
     @callback
     def resolve_request(
-        self,
-        language: str | None,
-        options: Mapping[str, Any] | None,
-        *,
-        now: datetime | None = None,
+        self, language: str | None, options: Mapping[str, Any] | None
     ) -> ResolvedRequest:
-        """Validate and apply Adaptive TTS policy to a request."""
-        snapshot = self._policy_snapshot_from_options(options, now=now)
-        return self._resolve_request_with_snapshot(language, options, snapshot)
+        """Resolve without consuming a pending voice."""
+        snapshot = self._snapshot(options)
+        resolved = next(self._attempts(snapshot, language, options), None)
+        if resolved is None:
+            raise HomeAssistantError("No compatible TTS provider available")
+        return resolved
 
     async def async_resolve_request_for_preflight(
-        self,
-        language: str | None,
-        options: Mapping[str, Any] | None,
+        self, language, options
     ) -> ResolvedRequest:
-        """Resolve without consuming a valid one-shot, but recover failed overrides."""
-        snapshot = self._policy_snapshot_from_options(options)
-        request_override = self._override_from_snapshot(snapshot)
-        request_scope = (
-            snapshot.override_scope if request_override is not None else None
-        )
-        try:
-            return self._resolve_request_with_snapshot(language, options, snapshot)
-        except Exception:
-            await self._async_clear_failed_voice_override(
-                request_override, request_scope
-            )
-            raise
+        return self.resolve_request(language, options)
 
-    async def _async_resolve_for_synthesis(
-        self,
-        language: str | None,
-        options: Mapping[str, Any] | None,
-    ) -> ResolvedRequest:
-        """Resolve a synthesis request and clear a failing explicit override."""
-        snapshot = self._policy_snapshot_from_options(options)
-
-        # A next-request override must be claimed atomically. Otherwise two
-        # synthesis tasks can both resolve the same pending token while another
-        # override mutation holds this lock, then both use the supposedly
-        # one-shot voice after the lock becomes available.
+    async def _synthesize(self, request: TTSAudioRequest) -> TTSAudioResponse:
+        snapshot = self._snapshot(request.options)
         if snapshot.override_scope == SCOPE_NEXT_REQUEST:
             async with self._override_lock:
-                request_override = self._override_from_snapshot(snapshot)
-                try:
-                    resolved = self._resolve_request_with_snapshot(
-                        language, options, snapshot
+                if self._next_voice_override == snapshot.voice_override:
+                    self._next_voice_override = None
+                    self.status.refresh()
+                else:
+                    # This uniquely keyed request lost a claim. Never consume a
+                    # replacement one-shot that belongs to a later request.
+                    snapshot = replace(
+                        snapshot,
+                        voice_override=self.persistent_voice_override,
+                        override_scope=SCOPE_PERSISTENT
+                        if self.persistent_voice_override
+                        else None,
                     )
-                except Exception:
-                    self._clear_matching_next_voice_override(request_override)
-                    raise
-                self._clear_matching_next_voice_override(resolved.voice_override)
-                return resolved
 
-        request_override = self._override_from_snapshot(snapshot)
-        request_scope = (
-            snapshot.override_scope if request_override is not None else None
+        def failed(attempt: ResolvedRequest) -> None:
+            # HA has already chosen a cache key. Rotate it *before* retrying
+            # so recovered requests never hit audio from a degraded attempt.
+            self._cache_epoch = secrets.token_hex(12)
+            self.status.failed(attempt)
+
+        actual, response = await synthesize(
+            self._attempts(snapshot, request.language, request.options),
+            self._underlying_for_entity_id,
+            request.message_gen,
+            failed,
         )
-        try:
-            return self._resolve_request_with_snapshot(language, options, snapshot)
-        except Exception:
-            await self._async_clear_failed_voice_override(
-                request_override, request_scope
-            )
-            raise
+        if prepared := (request.options or {}).get(CACHE_POLICY_OPTION):
+            prepared.actual = actual
+            if prepared.catalog is not None and (
+                (snapshot.available and actual.underlying_entity_id == snapshot.backup)
+                or self.cache_catalog(snapshot) != prepared.catalog
+            ):
+                # The provider changed after the cache lookup but before audio.
+                self._cache_epoch = secrets.token_hex(12)
+        self.status.record(actual)
+        return response
 
     @override
     async def async_get_tts_audio(
         self, message: str, language: str, options: dict[str, Any]
     ) -> TtsAudioType:
-        """Generate one-shot audio through the underlying entity."""
-        resolved = await self._async_resolve_for_synthesis(language, options)
-        underlying = self._underlying_for_entity_id(resolved.underlying_entity_id)
-        if underlying is None:
-            await self._async_clear_failed_voice_override(
-                resolved.voice_override, resolved.voice_override_scope
-            )
-            raise HomeAssistantError(
-                f"Underlying TTS entity {resolved.underlying_entity_id} disappeared"
-            )
-        try:
-            extension, data = await underlying.async_get_tts_audio(
-                message, resolved.language, resolved.options
-            )
-            extension, data = _validate_tts_audio_result(
-                resolved.underlying_entity_id, extension, data
-            )
-        except HomeAssistantError:
-            await self._async_clear_failed_voice_override(
-                resolved.voice_override, resolved.voice_override_scope
-            )
-            raise
-        except Exception as err:
-            await self._async_clear_failed_voice_override(
-                resolved.voice_override, resolved.voice_override_scope
-            )
-            _LOGGER.error(
-                "Underlying TTS generation failed for %s: %s",
-                resolved.underlying_entity_id,
-                err,
-            )
-            raise HomeAssistantError(
-                f"TTS generation failed in {resolved.underlying_entity_id}: {err}"
-            ) from err
-        return extension, data
+        async def text():
+            yield message
+
+        response = await self._synthesize(TTSAudioRequest(language, options, text()))
+        return response.extension, b"".join([part async for part in response.data_gen])
 
     @override
     async def async_stream_tts_audio(
         self, request: TTSAudioRequest
     ) -> TTSAudioResponse:
-        """Forward streaming input when supported, otherwise safely collect it."""
-        resolved = await self._async_resolve_for_synthesis(
-            request.language, request.options
+        return await self._synthesize(request)
+
+    @override
+    async def async_speak(
+        self,
+        media_player_entity_id: list[str],
+        message: str,
+        cache: bool,
+        language: str | None = None,
+        options: dict | None = None,
+    ) -> None:
+        """Give all players the same stream token for one tts.speak action."""
+        stream = tts.async_create_stream(self.hass, self.entity_id, language, options)
+        stream.use_file_cache = cache
+        stream.async_set_message(message)
+        await self.hass.services.async_call(
+            "media_player",
+            "play_media",
+            {
+                "entity_id": media_player_entity_id,
+                "media_content_id": stream.media_source_id,
+                "media_content_type": "music",
+                "announce": True,
+            },
+            blocking=True,
+            context=self._context,
         )
-        underlying = self._underlying_for_entity_id(resolved.underlying_entity_id)
-        if underlying is None:
-            await self._async_clear_failed_voice_override(
-                resolved.voice_override, resolved.voice_override_scope
-            )
-            raise HomeAssistantError(
-                f"Underlying TTS entity {resolved.underlying_entity_id} disappeared"
-            )
-        try:
-            supports_streaming = underlying.async_supports_streaming_input()
-        except HomeAssistantError:
-            await self._async_clear_failed_voice_override(
-                resolved.voice_override, resolved.voice_override_scope
-            )
-            raise
-        except Exception as err:
-            await self._async_clear_failed_voice_override(
-                resolved.voice_override, resolved.voice_override_scope
-            )
-            raise HomeAssistantError(
-                f"Could not read TTS streaming capability from "
-                f"{resolved.underlying_entity_id}: {err}"
-            ) from err
-
-        if supports_streaming:
-            try:
-                response = await underlying.async_stream_tts_audio(
-                    TTSAudioRequest(
-                        resolved.language, resolved.options, request.message_gen
-                    )
-                )
-                response = _validate_stream_response(
-                    resolved.underlying_entity_id, response
-                )
-            except HomeAssistantError:
-                await self._async_clear_failed_voice_override(
-                    resolved.voice_override, resolved.voice_override_scope
-                )
-                raise
-            except Exception as err:
-                await self._async_clear_failed_voice_override(
-                    resolved.voice_override, resolved.voice_override_scope
-                )
-                _LOGGER.error(
-                    "Underlying streaming TTS generation failed for %s: %s",
-                    resolved.underlying_entity_id,
-                    err,
-                )
-                raise HomeAssistantError(
-                    f"Streaming TTS generation failed in "
-                    f"{resolved.underlying_entity_id}: {err}"
-                ) from err
-
-            async def guarded_data_gen():
-                has_audio = False
-                try:
-                    async for chunk in response.data_gen:
-                        if not isinstance(chunk, bytes):
-                            raise HomeAssistantError(
-                                f"Invalid TTS audio chunk returned by "
-                                f"{resolved.underlying_entity_id}"
-                            )
-                        if chunk:
-                            has_audio = True
-                        yield chunk
-                except HomeAssistantError:
-                    await self._async_clear_failed_voice_override(
-                        resolved.voice_override, resolved.voice_override_scope
-                    )
-                    raise
-                except Exception as err:
-                    await self._async_clear_failed_voice_override(
-                        resolved.voice_override, resolved.voice_override_scope
-                    )
-                    raise HomeAssistantError(
-                        f"Streaming TTS audio failed in "
-                        f"{resolved.underlying_entity_id}: {err}"
-                    ) from err
-                if not has_audio:
-                    await self._async_clear_failed_voice_override(
-                        resolved.voice_override, resolved.voice_override_scope
-                    )
-                    raise HomeAssistantError(
-                        f"No TTS audio returned by {resolved.underlying_entity_id}"
-                    )
-
-            return TTSAudioResponse(response.extension, guarded_data_gen())
-
-        try:
-            message = "".join([chunk async for chunk in request.message_gen])
-            extension, data = await underlying.async_get_tts_audio(
-                message, resolved.language, resolved.options
-            )
-            extension, data = _validate_tts_audio_result(
-                resolved.underlying_entity_id, extension, data
-            )
-        except HomeAssistantError:
-            await self._async_clear_failed_voice_override(
-                resolved.voice_override, resolved.voice_override_scope
-            )
-            raise
-        except Exception as err:
-            await self._async_clear_failed_voice_override(
-                resolved.voice_override, resolved.voice_override_scope
-            )
-            _LOGGER.error(
-                "Underlying TTS generation failed for %s: %s",
-                resolved.underlying_entity_id,
-                err,
-            )
-            raise HomeAssistantError(
-                f"TTS generation failed in {resolved.underlying_entity_id}: {err}"
-            ) from err
-
-        async def data_gen():
-            yield data
-
-        return TTSAudioResponse(extension, data_gen())

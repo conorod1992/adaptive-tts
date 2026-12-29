@@ -8,6 +8,7 @@ from homeassistant.const import CONF_NAME
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.adaptive_tts.const import (
+    CONF_ROUTING_RULES,
     CONF_UNDERLYING_TTS_ENTITY,
     DOMAIN,
 )
@@ -23,11 +24,11 @@ async def test_config_flow_succeeds_without_quiet_hours_step(hass) -> None:
     hass.states.async_set("tts.source", "unknown")
     with (
         patch(
-            "custom_components.adaptive_tts.config_flow.get_tts_entity",
+            "custom_components.adaptive_tts.helpers.get_tts_entity",
             return_value=source,
         ),
         patch(
-            "custom_components.adaptive_tts.config_flow.is_adaptive_entity",
+            "custom_components.adaptive_tts.helpers.is_adaptive_entity",
             return_value=False,
         ),
         patch(
@@ -61,11 +62,11 @@ async def test_config_flow_rejects_missing_provider(hass) -> None:
     hass.states.async_set("tts.source", "unknown")
     with (
         patch(
-            "custom_components.adaptive_tts.config_flow.get_tts_entity",
+            "custom_components.adaptive_tts.helpers.get_tts_entity",
             return_value=None,
         ),
         patch(
-            "custom_components.adaptive_tts.config_flow.is_adaptive_entity",
+            "custom_components.adaptive_tts.helpers.is_adaptive_entity",
             return_value=False,
         ),
         patch(
@@ -99,7 +100,7 @@ async def test_recursive_provider_is_rejected(hass) -> None:
     hass.states.async_set("tts.adaptive", "unknown")
     with (
         patch(
-            "custom_components.adaptive_tts.config_flow.is_adaptive_entity",
+            "custom_components.adaptive_tts.helpers.is_adaptive_entity",
             return_value=True,
         ),
         patch(
@@ -123,11 +124,13 @@ async def test_recursive_provider_is_rejected(hass) -> None:
 
 @pytest.mark.asyncio
 async def test_options_flow_updates_only_provider(hass) -> None:
-    """Configure changes the wrapped TTS provider without policy settings."""
+    """Provider options must preserve all existing routing rules and settings."""
+    existing = {CONF_ROUTING_RULES: [{"id": "keep-my-rule"}], "extension": 7}
     entry = MockConfigEntry(
         domain=DOMAIN,
         version=2,
         title="Bedroom TTS",
+        options=existing,
         data={
             CONF_NAME: "Bedroom TTS",
             CONF_UNDERLYING_TTS_ENTITY: "tts.old",
@@ -139,11 +142,11 @@ async def test_options_flow_updates_only_provider(hass) -> None:
     hass.states.async_set("tts.new", "unknown")
     with (
         patch(
-            "custom_components.adaptive_tts.config_flow.get_tts_entity",
+            "custom_components.adaptive_tts.helpers.get_tts_entity",
             return_value=source,
         ),
         patch(
-            "custom_components.adaptive_tts.config_flow.is_adaptive_entity",
+            "custom_components.adaptive_tts.helpers.is_adaptive_entity",
             return_value=False,
         ),
         patch(
@@ -161,4 +164,5 @@ async def test_options_flow_updates_only_provider(hass) -> None:
         )
 
     assert result["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY
-    assert result["data"] == {CONF_UNDERLYING_TTS_ENTITY: "tts.new"}
+    assert result["data"] == {**existing, CONF_UNDERLYING_TTS_ENTITY: "tts.new"}
+    assert entry.options == result["data"]

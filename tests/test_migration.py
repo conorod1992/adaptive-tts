@@ -5,12 +5,6 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.adaptive_tts import async_migrate_entry
 from custom_components.adaptive_tts.const import (
-    CONF_QUIET_END,
-    CONF_QUIET_LANGUAGE,
-    CONF_QUIET_MODE,
-    CONF_QUIET_OPTION,
-    CONF_QUIET_START,
-    CONF_QUIET_VALUE,
     CONF_UNDERLYING_TTS_ENTITY,
     DOMAIN,
 )
@@ -25,13 +19,13 @@ async def test_v1_migration_removes_quiet_hours_settings(hass) -> None:
         version=1,
         data={
             CONF_UNDERLYING_TTS_ENTITY: "tts.source",
-            CONF_QUIET_MODE: True,
-            CONF_QUIET_START: "23:00:00",
-            CONF_QUIET_END: "07:00:00",
-            CONF_QUIET_OPTION: "voice",
-            CONF_QUIET_LANGUAGE: "en-GB",
+            "quiet_mode": True,
+            "quiet_start": "23:00:00",
+            "quiet_end": "07:00:00",
+            "quiet_option": "voice",
+            "quiet_language": "en-GB",
         },
-        options={CONF_QUIET_VALUE: "whisper"},
+        options={"quiet_value": "whisper"},
     )
     entry.add_to_hass(hass)
 

@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import Iterable
 from contextlib import AsyncExitStack
+from datetime import datetime
 
 import voluptuous as vol
 from homeassistant.const import ATTR_ENTITY_ID
@@ -13,15 +14,19 @@ from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.service import async_extract_entity_ids
+from homeassistant.util import dt as dt_util
 
 from .const import (
     ATTR_DURATION,
     ATTR_LANGUAGE,
     ATTR_SCOPE,
+    ATTR_UNTIL,
     ATTR_VOICE,
     DATA_ENTITIES,
     DOMAIN,
     DURATION_NEXT_REQUEST,
+    DURATION_UNTIL,
     DURATION_UNTIL_CHANGED,
     SCOPE_ALL,
     SCOPE_NEXT_REQUEST,
@@ -41,20 +46,19 @@ def _non_empty_string(value) -> str:
     return text
 
 
-_SET_SCHEMA = vol.Schema(
+_SET_SCHEMA = cv.make_entity_service_schema(
     {
-        vol.Required(ATTR_ENTITY_ID): cv.entity_ids,
+        vol.Optional(ATTR_UNTIL): cv.datetime,
         vol.Required(ATTR_LANGUAGE): _non_empty_string,
         vol.Required(ATTR_VOICE): _non_empty_string,
         vol.Optional(ATTR_DURATION, default=DURATION_NEXT_REQUEST): vol.In(
-            (DURATION_NEXT_REQUEST, DURATION_UNTIL_CHANGED)
+            (DURATION_NEXT_REQUEST, DURATION_UNTIL_CHANGED, DURATION_UNTIL)
         ),
     }
 )
 
-_CLEAR_SCHEMA = vol.Schema(
+_CLEAR_SCHEMA = cv.make_entity_service_schema(
     {
-        vol.Required(ATTR_ENTITY_ID): cv.entity_ids,
         vol.Optional(ATTR_SCOPE, default=SCOPE_ALL): vol.In(
             (SCOPE_ALL, SCOPE_NEXT_REQUEST, SCOPE_PERSISTENT)
         ),
@@ -74,6 +78,7 @@ def _resolve_entities(hass: HomeAssistant, entity_ids: Iterable[str]):
         entity = None
         if (
             registry_entry is not None
+            and entity_id.startswith("tts.")
             and registry_entry.platform == DOMAIN
             and registry_entry.config_entry_id is not None
         ):
@@ -163,7 +168,7 @@ async def _async_commit_override_states(states) -> None:
 
 
 async def _async_set_voice_override_targets(
-    entities, language: str, voice: str, duration: str
+    entities, language: str, voice: str, duration: str, until: datetime | None = None
 ) -> None:
     """Apply one Set override action atomically across all targets."""
     entities = _unique_entities(entities)
@@ -178,7 +183,7 @@ async def _async_set_voice_override_targets(
         states = []
         for entity, override in zip(entities, validated, strict=True):
             original = entity._voice_override_state()
-            desired = entity._voice_override_state_with_set(override, duration)
+            desired = entity._voice_override_state_with_set(override, duration, until)
             states.append((entity, original, desired))
         await _async_commit_override_states(states)
 
@@ -198,20 +203,40 @@ async def _async_clear_voice_override_targets(entities, scope: str) -> None:
         await _async_commit_override_states(states)
 
 
+async def _targets(hass: HomeAssistant, call: ServiceCall):
+    """Expand native area, device, floor and label targeting, filtering indirect IDs."""
+    targets = await async_extract_entity_ids(call)
+    loaded = {e.entity_id for e in hass.data[DOMAIN][DATA_ENTITIES].values()}
+    direct = call.data.get(ATTR_ENTITY_ID, [])
+    if direct in ("all", ["all"]):
+        selected = loaded
+    else:
+        selected = (targets & loaded) | set(direct)
+    if not selected:
+        raise ServiceValidationError("No Adaptive TTS entities matched the target")
+    return _resolve_entities(hass, sorted(selected))
+
+
 def async_register_services(hass: HomeAssistant) -> None:
     """Register Adaptive TTS actions."""
 
     async def _set_voice_override(call: ServiceCall) -> None:
-        entities = _resolve_entities(hass, call.data[ATTR_ENTITY_ID])
+        entities = await _targets(hass, call)
+        until = call.data.get(ATTR_UNTIL)
+        if (call.data[ATTR_DURATION] == DURATION_UNTIL) != (until is not None):
+            raise ServiceValidationError(
+                "Provide an expiration only for a timed override"
+            )
         await _async_set_voice_override_targets(
             entities,
             call.data[ATTR_LANGUAGE],
             call.data[ATTR_VOICE],
             call.data[ATTR_DURATION],
+            dt_util.as_utc(until) if until else None,
         )
 
     async def _clear_voice_override(call: ServiceCall) -> None:
-        entities = _resolve_entities(hass, call.data[ATTR_ENTITY_ID])
+        entities = await _targets(hass, call)
         await _async_clear_voice_override_targets(entities, call.data[ATTR_SCOPE])
 
     hass.services.async_register(

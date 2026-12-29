@@ -1,4 +1,4 @@
-"""Real Home Assistant acceptance test for routing save and reload."""
+"""Real Home Assistant acceptance test for live routing updates."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from custom_components.adaptive_tts.const import (
     DATA_ENTITIES,
     DOMAIN,
 )
-from custom_components.adaptive_tts.routing_entity import RoutedAdaptiveTTSEntity
+from custom_components.adaptive_tts.tts import AdaptiveTTSEntity
 
 
 class ReloadRoutingProvider(TextToSpeechEntity):
@@ -40,10 +40,10 @@ class ReloadRoutingProvider(TextToSpeechEntity):
 
 
 @pytest.mark.asyncio
-async def test_websocket_routing_save_reloads_entry_and_changes_live_behavior(
+async def test_websocket_routing_save_updates_live_policy_without_reloading(
     hass, tmp_path, hass_ws_client
 ) -> None:
-    """Saving routing over HA WebSocket reloads the entry and affects TTS."""
+    """A rule-only save changes TTS while preserving the original entity."""
     hass.config.config_dir = str(tmp_path)
     assert await async_setup_component(hass, "homeassistant", {}) is True
 
@@ -73,7 +73,7 @@ async def test_websocket_routing_save_reloads_entry_and_changes_live_behavior(
 
         assert entry.state is ConfigEntryState.LOADED
         original_entity = hass.data[DOMAIN][DATA_ENTITIES][entry.entry_id]
-        assert isinstance(original_entity, RoutedAdaptiveTTSEntity)
+        assert isinstance(original_entity, AdaptiveTTSEntity)
         assert original_entity.entity_id is not None
         entity_id = original_entity.entity_id
 
@@ -109,10 +109,10 @@ async def test_websocket_routing_save_reloads_entry_and_changes_live_behavior(
 
         assert entry.state is ConfigEntryState.LOADED
         assert entry.options[CONF_ROUTING_RULES] == rules
-        reloaded_entity = hass.data[DOMAIN][DATA_ENTITIES][entry.entry_id]
-        assert isinstance(reloaded_entity, RoutedAdaptiveTTSEntity)
-        assert reloaded_entity is not original_entity
-        assert reloaded_entity.entity_id == entity_id
+        updated_entity = hass.data[DOMAIN][DATA_ENTITIES][entry.entry_id]
+        assert isinstance(updated_entity, AdaptiveTTSEntity)
+        assert updated_entity is original_entity
+        assert updated_entity.entity_id == entity_id
 
         stream = ha_tts.async_create_stream(hass, entity_id)
         stream.async_set_message("Use the saved route")

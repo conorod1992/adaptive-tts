@@ -4,16 +4,18 @@
     "step": {
       "user": {
         "title": "Create an Adaptive TTS entity",
-        "description": "Choose the TTS entity Adaptive TTS should wrap. Voice changes are controlled through Adaptive TTS actions or the integration panel.",
+        "description": "Choose the TTS entity Adaptive TTS should wrap. Voice changes are controlled through Adaptive TTS actions or the integration panel. If the primary fails, the backup receives the text and uses its own voice. Changing the primary clears provider-specific overrides and keeps routing rules.",
         "data": {
           "name": "Name",
-          "underlying_tts_entity": "Underlying TTS entity"
+          "underlying_tts_entity": "Underlying TTS entity",
+          "backup_tts_entity": "Backup TTS entity (optional)"
         }
       }
     },
     "error": {
       "provider_not_found": "The selected TTS entity is not currently available.",
-      "recursive_provider": "Adaptive TTS entities cannot wrap other Adaptive TTS entities."
+      "recursive_provider": "Adaptive TTS entities cannot wrap other Adaptive TTS entities.",
+      "same_provider": "Choose a different provider for backup."
     },
     "abort": {
       "provider_not_found": "The selected TTS entity is no longer available."
@@ -23,18 +25,34 @@
     "step": {
       "init": {
         "title": "Change underlying provider",
-        "description": "Choose the TTS entity Adaptive TTS should wrap.",
+        "description": "Choose the TTS entity Adaptive TTS should wrap. If the primary fails, the backup receives the text and uses its own voice. Changing the primary clears provider-specific overrides and keeps routing rules.",
         "data": {
-          "underlying_tts_entity": "Underlying TTS entity"
+          "underlying_tts_entity": "Underlying TTS entity",
+          "backup_tts_entity": "Backup TTS entity (optional)"
         }
       }
     },
     "error": {
       "provider_not_found": "The selected TTS entity is not currently available.",
-      "recursive_provider": "Adaptive TTS entities cannot wrap other Adaptive TTS entities."
+      "recursive_provider": "Adaptive TTS entities cannot wrap other Adaptive TTS entities.",
+      "same_provider": "Choose a different provider for backup."
     },
     "abort": {
       "provider_not_found": "The selected TTS entity is no longer available."
+    }
+  },
+  "issues": {
+    "missing_provider": {
+      "title": "TTS provider unavailable for {name}",
+      "description": "Check or replace the following provider in Adaptive TTS. This notice clears when it recovers.\n\n{details}"
+    },
+    "invalid_rules": {
+      "title": "Check voice routing rules for {name}",
+      "description": "Review the conditions and voice settings of these rules in Adaptive TTS. Other valid rules continue to work.\n\n{details}"
+    },
+    "invalid_override": {
+      "title": "Voice override suspended for {name}",
+      "description": "Select another voice or clear the override in Adaptive TTS. The saved override will resume if the voice returns.\n\n{details}"
     }
   }
 }

@@ -11,140 +11,200 @@ from homeassistant.components import websocket_api
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.condition import (
     ConditionChecker,
+    async_extract_entities,
     async_validate_condition_config,
 )
 from homeassistant.helpers.condition import (
     async_from_config as async_condition_from_config,
 )
 
-from .const import CONF_ROUTING_RULES, DATA_ENTITIES, DOMAIN
+from .const import (
+    CONF_BACKUP,
+    CONF_ROUTING_RULES,
+    CONF_UNDERLYING_TTS_ENTITY,
+    DATA_ENTITIES,
+    DOMAIN,
+)
+from .helpers import entry_config, provider_errors, provider_options
 
 _LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
 class RoutingVoice:
-    """Voice selected by a conditional routing rule."""
+    """A condition match, filtered by incoming language at synthesis time."""
 
     rule_id: str
     rule_name: str
     voice: str
     language: str | None = None
+    match_language: str | None = None
+    respect_voice: bool = False
+    speed: float | str | None = None
+    style: str | None = None
+
+    def applies(self, language: str, explicit_voice: bool) -> bool:
+        """A language without a region matches every variant of that language."""
+        if self.respect_voice and explicit_voice:
+            return False
+        return language_matches(self.match_language, language)
+
+
+def language_matches(pattern: str | None, language: str) -> bool:
+    """Match an optional input locale independently of the output voice."""
+    if not pattern:
+        return True
+    pattern = pattern.replace("_", "-").casefold()
+    language = language.replace("_", "-").casefold()
+    return pattern == language or pattern == language.partition("-")[0]
+
+
+def conditions_match(checkers: list[ConditionChecker]) -> bool:
+    """Match HA's top-level AND semantics. Disabled checkers return None."""
+    return all(checker.async_check() is not False for checker in checkers)
+
+
+async def compile_conditions(
+    hass: HomeAssistant, conditions: list, *, tracked: set[str] | None = None
+) -> list[ConditionChecker]:
+    """Compile a single condition list, releasing partially built checkers."""
+    checkers = []
+    try:
+        for config in conditions:
+            if not isinstance(config, dict):
+                raise vol.Invalid("Each routing condition must be an object")
+            if config.get("enabled") is False:
+                continue
+            validated = await async_validate_condition_config(hass, config)
+            checker = await async_condition_from_config(hass, validated)
+            checkers.append(checker)
+            if tracked is not None and not hasattr(checker, "async_track_changes"):
+                # Older Home Assistant versions expose only static dependencies.
+                try:
+                    tracked.update(async_extract_entities(validated))
+                except Exception:
+                    # A checker can still be evaluated by the polling fallback.
+                    _LOGGER.debug("Could not extract condition entities", exc_info=True)
+        return checkers
+    except BaseException:
+        for checker in checkers:
+            checker.async_unload()
+        raise
 
 
 @dataclass(slots=True)
 class _CompiledRule:
-    """A validated rule and its Home Assistant condition checkers."""
-
-    rule_id: str
-    name: str
-    enabled: bool
-    voice: str
-    language: str | None
+    route: RoutingVoice
     checkers: list[ConditionChecker]
 
-    def matches(self) -> bool:
-        """Return whether every top-level condition currently matches."""
-        return all(bool(checker.async_check()) for checker in self.checkers)
-
     def unload(self) -> None:
-        """Release resources owned by Home Assistant condition checkers."""
         for checker in self.checkers:
             checker.async_unload()
 
 
 class ConditionalVoiceRouter:
-    """Compile and evaluate ordered Home Assistant condition rules."""
+    """Compile each enabled rule independently without altering stored data."""
 
     def __init__(self, entry: ConfigEntry) -> None:
-        """Initialize an empty router for a config entry."""
         self._entry = entry
         self._rules: list[_CompiledRule] = []
+        self.tracked_entities: set[str] = set()
+        self.errors: dict[str, str] = {}
+        self.evaluation_errors: dict[str, str] = {}
+
+    @property
+    def checkers(self) -> list[ConditionChecker]:
+        """Checks whose dependencies drive live dashboard updates."""
+        return [checker for rule in self._rules for checker in rule.checkers]
+
+    @property
+    def routes(self) -> list[RoutingVoice]:
+        """All compiled routes, including those whose conditions are false."""
+        return [rule.route for rule in self._rules]
 
     async def async_setup(self, hass: HomeAssistant) -> None:
-        """Validate and compile configured rules using HA's native condition engine."""
         self.async_unload()
-        raw_rules = {**self._entry.data, **self._entry.options}.get(
-            CONF_ROUTING_RULES, []
-        )
+        self.errors.clear()
+        self.evaluation_errors.clear()
+        raw_rules = stored_rules(self._entry)
         if not isinstance(raw_rules, list):
-            _LOGGER.warning(
-                "Ignoring malformed conditional voice routing rules for %s",
-                self._entry.entry_id,
-            )
+            self.errors["Routing rules"] = "Invalid rule list"
             return
-
-        compiled: list[_CompiledRule] = []
-        current_checkers: list[ConditionChecker] = []
-        try:
-            for raw_rule in raw_rules:
-                rule = _validate_rule_shape(raw_rule)
-                current_checkers = []
-                for condition_config in rule["conditions"]:
-                    validated = await async_validate_condition_config(
-                        hass, condition_config
-                    )
-                    checker = await async_condition_from_config(hass, validated)
-                    current_checkers.append(checker)
-                compiled.append(
-                    _CompiledRule(
-                        rule_id=rule["id"],
-                        name=rule["name"],
-                        enabled=rule["enabled"],
-                        voice=rule["voice"],
-                        language=rule.get("language") or None,
-                        checkers=current_checkers,
-                    )
+        seen = set()
+        for number, raw in enumerate(raw_rules, 1):
+            if isinstance(raw, dict) and raw.get("enabled") is False:
+                continue
+            try:
+                rule = _validate_rule_shape(raw)
+                if rule["id"] in seen:
+                    raise vol.Invalid("Duplicate rule ID")
+                route = RoutingVoice(
+                    rule["id"],
+                    rule["name"],
+                    rule["voice"],
+                    rule.get("language"),
+                    rule.get("match_language"),
+                    rule.get("respect_voice", False),
+                    rule.get("speed"),
+                    rule.get("style"),
                 )
-                current_checkers = []
-        except Exception as err:
-            for checker in current_checkers:
-                checker.async_unload()
-            for rule in compiled:
-                rule.unload()
-            _LOGGER.warning(
-                "Ignoring invalid persisted conditional voice routing rules for %s: %s",
-                self._entry.entry_id,
-                err,
-            )
-            return
-
-        self._rules = compiled
+                checks = await compile_conditions(
+                    hass, rule["conditions"], tracked=self.tracked_entities
+                )
+            except Exception as err:
+                name = raw.get("name") if isinstance(raw, dict) else None
+                label = f"{number}. {name or 'Unnamed rule'}"
+                self.errors[label] = "Invalid settings or missing condition target"
+                _LOGGER.warning(
+                    "Skipping invalid rule %s in %s: %s",
+                    label,
+                    self._entry.entry_id,
+                    err,
+                )
+                continue
+            self._rules.append(_CompiledRule(route, checks))
+            seen.add(route.rule_id)
 
     def async_unload(self) -> None:
-        """Unload all compiled conditions."""
+        """Release all resources owned by condition checkers."""
+        self.tracked_entities.clear()
         rules, self._rules = self._rules, []
         for rule in rules:
             rule.unload()
 
     def matching_voices(self) -> list[RoutingVoice]:
-        """Return matching enabled rules in configured priority order."""
-        matches: list[RoutingVoice] = []
+        """Capture all matches so the request can filter them by language."""
+        matches = []
+        self.evaluation_errors.clear()
         for rule in self._rules:
-            if not rule.enabled:
-                continue
             try:
-                matched = rule.matches()
-            except Exception as err:
-                _LOGGER.warning(
-                    "Conditional voice routing rule %s (%s) could not be evaluated: %s",
-                    rule.name,
-                    rule.rule_id,
-                    err,
-                )
-                continue
-            if matched:
-                matches.append(
-                    RoutingVoice(
-                        rule_id=rule.rule_id,
-                        rule_name=rule.name,
-                        voice=rule.voice,
-                        language=rule.language,
-                    )
+                if conditions_match(rule.checkers):
+                    matches.append(rule.route)
+            except Exception:
+                self.evaluation_errors[rule.route.rule_name] = (
+                    "Could not evaluate conditions"
                 )
         return matches
+
+
+def stored_rules(entry: ConfigEntry) -> Any:
+    """Return original rules, preserving even stale provider voice IDs."""
+    return entry.options.get(CONF_ROUTING_RULES, entry.data.get(CONF_ROUTING_RULES, []))
+
+
+def _speed(value):
+    """Providers accept either a positive scale or a named speed."""
+    if isinstance(value, str) and 0 < len(value.strip()) <= 64:
+        try:
+            value = float(value)
+        except ValueError:
+            return value.strip()
+    if type(value) in (float, int) and 0 < value <= 10:
+        return value
+    raise vol.Invalid("Speed must be a positive number up to 10 or a named speed")
 
 
 _RULE_SHAPE = vol.Schema(
@@ -154,6 +214,12 @@ _RULE_SHAPE = vol.Schema(
         vol.Optional("enabled", default=True): bool,
         vol.Required("conditions"): vol.All(list, vol.Length(min=1)),
         vol.Optional("language"): vol.Any(None, str),
+        vol.Optional("match_language"): vol.All(
+            str, str.strip, vol.Length(min=1, max=64)
+        ),
+        vol.Optional("respect_voice"): bool,
+        vol.Optional("speed"): _speed,
+        vol.Optional("style"): vol.All(str, str.strip, vol.Length(min=1, max=100)),
         vol.Required("voice"): vol.All(str, vol.Length(min=1, max=255)),
     },
     extra=vol.PREVENT_EXTRA,
@@ -177,13 +243,22 @@ def _validate_rule_shape(rule: Any) -> dict[str, Any]:
     return validated
 
 
-async def _validate_rules(hass: HomeAssistant, rules: Any) -> list[dict[str, Any]]:
-    """Validate all rules and their native Home Assistant conditions."""
+async def _validate_rules(
+    hass: HomeAssistant, rules: Any, previous: Any = None
+) -> list[dict[str, Any]]:
+    """Validate new and changed conditions without blocking unrelated edits."""
     if not isinstance(rules, list):
         raise vol.Invalid("Rules must be a list")
     if len(rules) > 50:
         raise vol.Invalid("A maximum of 50 routing rules is supported")
 
+    existing = {
+        item["id"]: item.get("conditions")
+        for item in (previous if isinstance(previous, list) else [])
+        if isinstance(item, dict)
+        and isinstance(item.get("id"), str)
+        and item.get("enabled", True)
+    }
     validated_rules: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for raw_rule in rules:
@@ -191,10 +266,18 @@ async def _validate_rules(hass: HomeAssistant, rules: Any) -> list[dict[str, Any
         if rule["id"] in seen_ids:
             raise vol.Invalid(f"Duplicate routing rule id: {rule['id']}")
         seen_ids.add(rule["id"])
+        # A device may have disappeared since the original rule was saved.
+        # The compiler reports this via Repairs. Other settings remain editable.
+        changed = existing.get(rule["id"]) != rule["conditions"]
         for condition_config in rule["conditions"]:
             if not isinstance(condition_config, dict):
                 raise vol.Invalid("Each routing condition must be an object")
-            await async_validate_condition_config(hass, condition_config)
+            if (
+                changed
+                and rule["enabled"]
+                and condition_config.get("enabled") is not False
+            ):
+                await async_validate_condition_config(hass, condition_config)
         validated_rules.append(rule)
     return validated_rules
 
@@ -223,9 +306,7 @@ def websocket_routing_get(
     """Return ordered routing rules for one Adaptive TTS entity."""
     try:
         entity = _adaptive_entity(hass, msg["entity_id"])
-        rules = {**entity._entry.data, **entity._entry.options}.get(
-            CONF_ROUTING_RULES, []
-        )
+        rules = stored_rules(entity._entry)
     except HomeAssistantError as err:
         connection.send_error(msg["id"], websocket_api.ERR_NOT_FOUND, str(err))
         return
@@ -240,6 +321,14 @@ def websocket_routing_get(
         vol.Required("type"): "adaptive_tts/routing_save",
         vol.Required("entity_id"): str,
         vol.Required("rules"): list,
+        vol.Optional("base_rules"): list,
+        vol.Optional("config_entry_id"): str,
+        vol.Optional("providers"): {
+            vol.Required("primary"): cv.entity_id,
+            vol.Required("backup"): vol.Any(None, cv.entity_id),
+            vol.Required("previous_primary"): str,
+            vol.Required("previous_backup"): vol.Any(None, str),
+        },
     }
 )
 @websocket_api.async_response
@@ -251,10 +340,33 @@ async def websocket_routing_save(
     """Validate, persist and reload ordered conditional voice routing rules."""
     try:
         entity = _adaptive_entity(hass, msg["entity_id"])
-        rules = await _validate_rules(hass, msg["rules"])
         entry = entity._entry
+        if msg.get("config_entry_id", entry.entry_id) != entry.entry_id:
+            raise vol.Invalid("Entity changed elsewhere. Reload before saving.")
+        rules = await _validate_rules(hass, msg["rules"], stored_rules(entry))
+        if entity is not _adaptive_entity(hass, msg["entity_id"]) or (
+            "base_rules" in msg and msg["base_rules"] != stored_rules(entry)
+        ):
+            raise vol.Invalid("Rules changed elsewhere. Reload before saving.")
         options = dict(entry.options)
-        if rules:
+        if settings := msg.get("providers"):
+            if entity.provider_ids != (
+                settings["previous_primary"],
+                settings["previous_backup"],
+            ):
+                raise vol.Invalid("Providers changed elsewhere. Reload before saving.")
+            if entity.provider_ids != (settings["primary"], settings["backup"]):
+                values = {
+                    CONF_UNDERLYING_TTS_ENTITY: settings["primary"],
+                    CONF_BACKUP: settings["backup"],
+                }
+                errors = provider_errors(hass, values, entry_config(entry))
+                if errors:
+                    raise vol.Invalid(
+                        "Select distinct, available, non-Adaptive TTS providers."
+                    )
+                options = provider_options(hass, options, values)
+        if rules or CONF_ROUTING_RULES in entry.data:
             options[CONF_ROUTING_RULES] = rules
         else:
             options.pop(CONF_ROUTING_RULES, None)

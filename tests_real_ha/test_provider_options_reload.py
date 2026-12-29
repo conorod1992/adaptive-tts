@@ -18,7 +18,7 @@ from custom_components.adaptive_tts.const import (
     DATA_ENTITIES,
     DOMAIN,
 )
-from custom_components.adaptive_tts.routing_entity import RoutedAdaptiveTTSEntity
+from custom_components.adaptive_tts.tts import AdaptiveTTSEntity
 
 
 class SwitchingProvider(TextToSpeechEntity):
@@ -85,7 +85,7 @@ async def test_options_flow_switches_provider_and_reloads_live_entity(
 
         assert entry.state is ConfigEntryState.LOADED
         original_entity = hass.data[DOMAIN][DATA_ENTITIES][entry.entry_id]
-        assert isinstance(original_entity, RoutedAdaptiveTTSEntity)
+        assert isinstance(original_entity, AdaptiveTTSEntity)
         assert original_entity.entity_id is not None
         entity_id = original_entity.entity_id
         assert original_entity.underlying_entity_id == provider_a_id
@@ -106,7 +106,7 @@ async def test_options_flow_switches_provider_and_reloads_live_entity(
         assert entry.state is ConfigEntryState.LOADED
         assert entry.options[CONF_UNDERLYING_TTS_ENTITY] == provider_b_id
         reloaded_entity = hass.data[DOMAIN][DATA_ENTITIES][entry.entry_id]
-        assert isinstance(reloaded_entity, RoutedAdaptiveTTSEntity)
+        assert isinstance(reloaded_entity, AdaptiveTTSEntity)
         assert reloaded_entity is not original_entity
         assert reloaded_entity.entity_id == entity_id
         assert reloaded_entity.underlying_entity_id == provider_b_id
