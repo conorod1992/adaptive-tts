@@ -200,10 +200,6 @@ async def test_preferred_output_hint_stays_manager_owned_after_provider_change(
     async def internal_stream(request):
         return await entity.async_stream_tts_audio(request)
 
-    async def passthrough_conversion(_hass, _extension, audio_input, *args, **kwargs):
-        async for chunk in audio_input:
-            yield chunk
-
     with (
         patch(
             "custom_components.adaptive_tts.tts.get_tts_entity",
@@ -219,15 +215,11 @@ async def test_preferred_output_hint_stays_manager_owned_after_provider_change(
             "internal_async_stream_tts_audio",
             side_effect=internal_stream,
         ),
-        patch(
-            "homeassistant.components.tts._async_convert_audio",
-            new=passthrough_conversion,
-        ),
     ):
         prepared = ha_tts.async_create_stream(
             hass,
             "tts.adaptive",
-            options={ha_tts.ATTR_PREFERRED_FORMAT: "wav"},
+            options={ha_tts.ATTR_PREFERRED_FORMAT: "mp3"},
         )
         hass.config_entries.async_update_entry(
             entry,

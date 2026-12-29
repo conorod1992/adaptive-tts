@@ -24,7 +24,11 @@ jobs:
           python-version: "3.14"
           cache: pip
       - run: python -m pip install -r requirements_test.txt
-      - run: python -m pytest tests
+      # The test plugin pins an older Core. Install the latest stable Core last.
+      - run: python -m pip install --upgrade homeassistant
+      - run: python scripts/install_real_ha_component_requirements.py
+      - run: python -c "from homeassistant.const import __version__; print(__version__)"
+      - run: python -m scripts.run_real_ha_tests tests
       - run: python -m ruff check .
       - run: python -m ruff format --check .
 
@@ -52,6 +56,7 @@ jobs:
           python-version: "3.14"
           cache: pip
       - run: python -m pip install -r requirements_real_ha.txt
+      - run: python -m pip install --upgrade homeassistant
       - run: python scripts/install_real_ha_component_requirements.py
       - name: Show Home Assistant version
         run: python -c "from homeassistant.const import __version__; print(__version__)"
@@ -93,8 +98,8 @@ jobs:
               + version("pytest-homeassistant-custom-component")
           )
           PY
-      - name: Run Real HA acceptance tests against upcoming HA
-        run: python -m scripts.run_real_ha_tests tests_real_ha
+      - name: Run unit and acceptance tests against upcoming HA
+        run: python -m scripts.run_real_ha_tests tests tests_real_ha
 
   hassfest:
     runs-on: ubuntu-latest

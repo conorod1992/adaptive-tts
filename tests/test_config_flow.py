@@ -126,6 +126,7 @@ async def test_options_flow_updates_only_provider(hass) -> None:
     """Configure changes the wrapped TTS provider without policy settings."""
     entry = MockConfigEntry(
         domain=DOMAIN,
+        version=2,
         title="Bedroom TTS",
         data={
             CONF_NAME: "Bedroom TTS",
