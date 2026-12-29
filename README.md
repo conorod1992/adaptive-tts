@@ -232,7 +232,7 @@ run the following commands for stable Home Assistant.
 
 ```bash
 python -m pip install -r requirements_test.txt
-python -m pip install --upgrade homeassistant
+python -m pip install --upgrade -c requirements_test_constraints.txt homeassistant
 python scripts/install_real_ha_component_requirements.py
 python -m playwright install --with-deps chromium --only-shell
 python -m scripts.run_real_ha_tests tests tests_real_ha
@@ -244,8 +244,10 @@ npx playwright install --with-deps chromium
 npm run test:browser
 ```
 
-Install Home Assistant after the pytest helper because the helper pins an
-older Core. The launcher initializes Home Assistant's dependency aliases before
+The pytest helper declares exact versions of an older Core and some of its
+dependencies. Pip reports those conflicts when installing the current Core.
+Apply the test constraint during both installs to keep the Bluetooth fixture
+compatible. The launcher initializes Home Assistant's dependency aliases before
 pytest loads HTTP plugins. The Validate workflow also runs the unit and
 acceptance suites against Home Assistant's `dev` branch.
 
