@@ -9,6 +9,32 @@ primary provider fails.
 The integration uses the text that Home Assistant supplies. It does not change
 the conversation, translate the message, adjust volume or choose speakers.
 
+[Install](#install-and-configure) · [Upgrade to 2.4.0](#upgrading-from-214) ·
+[Rules](#conditional-voice-routing) · [Overrides](#voice-overrides) ·
+[Dashboards](#dashboards-and-automations) · [Backup](#provider-failure-and-recovery) ·
+[Preview](#speech-preview-and-caching)
+
+## Upgrading from 2.1.4
+
+Update Adaptive TTS in HACS and restart Home Assistant. For manual installs,
+replace the `custom_components/adaptive_tts` folder before restarting. Refresh
+your browser if the previous panel is still open.
+
+Keep your existing entities, Assist pipelines and automations. Saved rules
+and **Until changed again** overrides carry over automatically. Restarting
+clears pending **Next TTS request** overrides.
+
+- Open **Settings → Devices & services → Adaptive TTS → Configure** and check
+  recent edits. Version 2.1.4 could report a successful save while keeping
+  older rules. Reapply any missing changes.
+- Check rules with disabled conditions. Home Assistant ignores those conditions,
+  so a rule with every condition disabled can still run. Disable the whole
+  rule to switch it off.
+- Existing rules still match any incoming language. For multilingual Assist,
+  [add a filter](#conditional-voice-routing) to each language-specific rule.
+
+[Read the 2.4.0 release notes](https://github.com/conorod1992/adaptive-tts/releases/tag/2.4.0)
+
 ## Install and configure
 
 Requires Home Assistant **2026.8.0 or later** and at least one working `tts.*`
@@ -58,12 +84,12 @@ shares one audio stream. Two separate actions are two requests.
 
 ## Conditional voice routing
 
-Use **+ Add rule** and give each rule a short name. The list supports up to 50
-rules per entity. The arrows change priority. Collapse rules to make ordering
-easier. **Append rules** copies rules from another Adaptive TTS entity into
-the current draft with new IDs. Review the copied voices before saving.
+### Use a softer English voice at night
 
-For an English bedtime rule, try these settings.
+Open **Configure**, select the destination entity and choose **+ Add rule**.
+Name it `English bedtime`. Under **Conditions**, add a **Time** condition
+with both limits below. Start with speed and style blank unless your provider
+supports those options.
 
 | Setting | Example | Effect |
 | --- | --- | --- |
@@ -78,15 +104,55 @@ New rules initially match the selected output language family. Existing rules
 without a language filter continue to match any input language. The output
 language changes how the provider reads text. It does not translate it.
 
-Top-level conditions use AND. Home Assistant's AND, OR and NOT groups work
-inside a rule. Disabled rules and disabled conditions are skipped. Disabling
-every condition can leave a rule with no restrictions, so turn off the whole
-rule to stop it matching.
+All enabled top-level conditions must match. Use Home Assistant's AND, OR
+and NOT groups for more complex rules. For example, add a state condition
+for `input_boolean.bedtime` equal to `on` to require both the time window
+and your bedtime switch. Disabled conditions are ignored.
 
 **Test conditions** checks the unsaved conditions and priority against current
 Home Assistant state. It does not synthesize speech, check provider acceptance
 or consume an override. **Save routing rules** validates changes and replaces
 the live rules without reloading the speech entity for rule-only edits.
+
+With just the time condition, this rule first and no override or requested
+voice, an English request at 23:00 uses the soft voice. A German request
+skips the rule. If your Assist pipeline already
+specifies a voice, turn off **Skip when a voice was requested** to let the
+bedtime rule take priority.
+
+To try the opposite, leave the checkbox on and run this action in
+**Developer tools → Actions** in YAML mode. Replace the entity IDs and
+`my_announcement_voice` with values from your setup. The explicit voice
+bypasses this rule. Other eligible rules and manual overrides still apply.
+
+```yaml
+action: tts.speak
+target:
+  entity_id: tts.bedroom
+data:
+  media_player_entity_id: media_player.bedside_left
+  message: "The front door is locked."
+  language: en-GB
+  options:
+    voice: "my_announcement_voice"
+```
+
+### Copy rules between rooms
+
+1. Save the rules on **Bedroom**, then select **Kitchen** at the top.
+2. Choose **Bedroom** under **Copy rules from** and click **Append rules**.
+   This adds independent copies after Kitchen’s existing rules. The limit
+   is 50 rules per entity.
+3. Check voice IDs, languages and room-specific conditions. A copied bedroom
+   motion condition still watches the bedroom until you change its target.
+4. Collapse rules and use the arrows to put specific rules above broad ones.
+   Choose **Save routing rules**. Later edits to Bedroom leave Kitchen alone.
+
+### Protect your edits
+
+You can save rule edits while the provider is offline. An unavailable voice
+keeps its ID until you choose a replacement. **Test conditions** still works
+for other rules if a higher-priority rule references a deleted device.
 
 If validation fails, the draft stays open. Editing while a save is in progress
 leaves the newer changes unsaved. If another tab changed the rules or
@@ -100,6 +166,16 @@ The **Voice override** section and the following actions use the same state.
 Both actions support individual Adaptive TTS entities, multiple entities or
 Home Assistant area targets. Each targeted wrapper must support the requested
 language and voice. Use the actual provider voice ID in automations.
+
+In **Configure → Voice override**, choose a duration, language and voice.
+If the provider accepts voice IDs without listing voices, enter the ID.
+For a timed override, select a future date and time. Click **Set voice override**.
+To remove one, choose **Next request only**, **Persistent or timed only**
+or **All overrides** under **Clear**, then click **Clear override**.
+
+The examples use sample entity and voice IDs. Substitute your own. For
+single actions use **Developer tools → Actions** in YAML mode. For the
+two-step script below use a new script’s YAML editor.
 
 ### Whisper for one announcement
 
@@ -127,7 +203,16 @@ override once, including a failed attempt or an Adaptive TTS preview. It is
 kept in memory and expires on entry reload or restart. Already-started audio
 cannot change voice midway through a reply.
 
+For an Assist reply, use the first action alone in a script that Assist
+can call. The pipeline must use the same Adaptive TTS entity. If Assist
+sets the override before it starts generating speech, the current reply
+uses the chosen voice. Other callers can claim it first on a shared entity.
+
 ### Keep a voice until 07:00
+
+Assign the **Adaptive TTS entity** to the bedroom area. Assigning only the
+speakers won’t target it. This example selects the next 07:00 in Home
+Assistant’s time zone, including when you run it after midnight.
 
 ```yaml
 action: adaptive_tts.set_voice_override
@@ -160,8 +245,10 @@ data:
   scope: persistent
 ```
 
-`scope` accepts `next_request`, `persistent` (including timed overrides), or
-`all` (the default). Clearing an override leaves saved rules intact.
+This clears a timed or indefinite override and keeps the pending next
+request. Use `scope: next_request` to cancel just the next request or
+`scope: all` (the default) to clear both. To clear an area, replace
+`entity_id: tts.bedroom` with `area_id: bedroom`. Saved rules stay intact.
 
 ## Dashboards and automations
 
@@ -179,11 +266,76 @@ and your entity registry.
   only the persistent slot. A pending one-shot still takes priority. For a
   provider that cannot list voices, enter the ID in the panel or action.
 
+### Put the controls on a dashboard
+
+Find the actual sensor and select IDs under **Settings → Devices & services
+→ Entities** by filtering for Adaptive TTS. Edit a dashboard, add a
+**Manual** card and paste this YAML with your IDs.
+
+```yaml
+type: entities
+title: Bedroom speech
+entities:
+  - entity: sensor.bedroom_active_voice
+    name: Next default voice
+  - type: attribute
+    entity: sensor.bedroom_active_voice
+    attribute: reason
+    name: Why this voice
+  - entity: select.bedroom_voice
+    name: Persistent voice
+```
+
+For example, choose a voice in the dropdown and watch the reason change
+to **Persistent override**. If a next-request override is pending, it wins
+once before the persistent voice takes over.
+
+### Use the dashboard entities in automations
+
+To return to normal routing each morning, use a time trigger at 07:00 and
+this action. To choose a voice instead, replace `Automatic` with the exact
+dropdown label, including the language and separator. The dropdown label
+differs from the raw voice ID used by `adaptive_tts.set_voice_override`.
+
+```yaml
+action: select.select_option
+target:
+  entity_id: select.bedroom_voice
+data:
+  option: "Automatic"
+```
+
+To check whether the last synthesis used Piper, try this in **Developer
+tools → Template** or as an automation’s template condition. Replace
+`tts.piper` with your backup’s entity ID. Before the first synthesis the
+expression returns false. Cached playback leaves the last result unchanged.
+
+```jinja
+{{ (state_attr('sensor.bedroom_active_voice', 'last') or {}).get('provider') == 'tts.piper' }}
+```
+
 ## Provider failure and recovery
 
 **Backup is optional.** Enabling it allows the backup provider to receive the
 message text. Account requirements, usage limits and costs apply to each
 provider, including retries and previews.
+
+### Add Piper as a backup
+
+1. Set up Piper in Home Assistant and confirm its TTS entity can speak the
+   languages you use. For example, try an English voice on `tts.piper`.
+2. Open **Configure** for `tts.bedroom` and expand **Speech providers**.
+   Keep your cloud voice provider as **Primary provider** and choose
+   `tts.piper` as **Backup provider**. Click **Save routing rules**.
+3. Use [Speech preview](#speech-preview-and-caching) to try Piper directly.
+   This checks the voice and language. To test automatic recovery in a test
+   setup, make the primary unavailable, preview a new sentence through
+   `tts.bedroom` and check the reported provider. Restore the primary and
+   try another sentence to confirm it takes over again.
+4. To disable backup, select **None** and save. Provider changes reload the
+   entry, so set any next-request override after saving.
+
+### What happens when speech fails
 
 - A broken condition or removed rule voice is skipped. Healthy rules still
   work. The original settings remain available for editing.
@@ -211,19 +363,25 @@ provider details. They omit spoken messages and raw condition definitions.
 
 ## Speech preview and caching
 
-The **Speech preview** section can use a related Assist pipeline's settings
-or compare Adaptive routing with either configured provider directly.
-It shows the actual provider, language and options used. Preview audio uses
-Home Assistant's temporary in-memory TTS stream and short-lived playback URL.
-Generating through Adaptive TTS consumes a pending next-request override.
-Previewing a provider directly bypasses the wrapper.
+1. Save your rule changes. In **Speech preview**, choose a related **Assist
+   pipeline** to load its settings or leave **Direct TTS selection** selected.
+2. Under **Preview through**, pick the primary or backup to hear it directly.
+   Choose a language, enter a short sentence and click **Generate**. Direct
+   previews bypass the rules and preserve pending overrides.
+3. Choose the Adaptive TTS entity and generate the same sentence to hear
+   saved routing. **This consumes a pending next-request override.** Check
+   the provider, language and options in **Generated preview** to see what
+   actually ran. You can edit the text and generate another preview.
+
+Preview audio uses Home Assistant's temporary in-memory TTS stream and
+short-lived playback URL. Setting the same persistent voice again can reuse
+cached speech for matching requests.
 
 Adaptive TTS reports the provider's streaming capability to Assist. Providers
 that need complete text can use Home Assistant's ordinary audio cache, including
-long replies. The wrapper binds the voice policy when Home Assistant computes
-the cache key for completed text, or when streamed synthesis starts. This lets
-an action taken during the Assist turn affect the same reply if it happens
-before synthesis. The private policy marker stays inside Home Assistant.
+long replies. Adaptive TTS chooses the voice when Home Assistant looks up
+the completed text in the cache or starts generating streamed audio. A later
+voice change applies to a future request.
 
 ## Development and verification
 
