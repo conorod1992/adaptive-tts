@@ -1,8 +1,8 @@
 set_voice_override:
   name: Set voice override
   description: >-
-    Override the voice used by an Adaptive TTS entity for the next TTS request
-    or persistently until it is changed or cleared.
+    Override the voice used by an Adaptive TTS entity for the next TTS request,
+    until a date and time, or persistently until changed or cleared.
   target:
     entity:
       integration: adaptive_tts
@@ -25,7 +25,7 @@ set_voice_override:
         text:
     duration:
       name: Duration
-      description: Apply once or keep using this voice until changed or cleared.
+      description: Apply once, until a specific time, or until changed or cleared.
       required: true
       default: next_request
       selector:
@@ -35,6 +35,13 @@ set_voice_override:
               value: next_request
             - label: Until changed again
               value: until_changed
+            - label: Until a date and time
+              value: until
+    until:
+      name: Expiration
+      description: Required only for a timed override. Uses the Home Assistant time zone.
+      selector:
+        datetime:
 
 clear_voice_override:
   name: Clear voice override

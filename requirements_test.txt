@@ -1,4 +1,2 @@
-ha-ffmpeg>=3.2.0
-mutagen>=1.47.0
-pytest-homeassistant-custom-component==0.13.357
+-r requirements_real_ha.txt
 ruff==0.16.1

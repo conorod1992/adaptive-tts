@@ -17,7 +17,7 @@ from custom_components.adaptive_tts.const import (
     DATA_ENTITIES,
     DOMAIN,
 )
-from custom_components.adaptive_tts.routing_entity import RoutedAdaptiveTTSEntity
+from custom_components.adaptive_tts.tts import AdaptiveTTSEntity
 
 
 class RequestTTSProvider(TextToSpeechEntity):
@@ -70,7 +70,7 @@ async def test_real_ha_manager_routes_request_through_loaded_adaptive_entity(
 
         assert entry.state is ConfigEntryState.LOADED
         entity = hass.data[DOMAIN][DATA_ENTITIES][entry.entry_id]
-        assert isinstance(entity, RoutedAdaptiveTTSEntity)
+        assert isinstance(entity, AdaptiveTTSEntity)
         assert entity.entity_id is not None
 
         manager_entity = ha_tts.get_engine_instance(hass, entity.entity_id)

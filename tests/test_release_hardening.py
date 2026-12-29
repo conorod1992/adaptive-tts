@@ -8,7 +8,6 @@ import pytest
 from custom_components.adaptive_tts.const import (
     DATA_ENTITIES,
     DOMAIN,
-    SCOPE_PERSISTENT,
 )
 from custom_components.adaptive_tts.diagnostics import (
     async_get_config_entry_diagnostics,
@@ -42,8 +41,8 @@ class _BrokenLanguagesTTS(MockTTS):
 
 
 @pytest.mark.asyncio
-async def test_failed_persistent_override_cleanup_neutralizes_storage(hass) -> None:
-    """A Store.remove failure cannot resurrect a rejected override on restart."""
+async def test_malformed_override_cleanup_neutralizes_storage(hass) -> None:
+    """A Store.remove failure cannot revive malformed settings after restart."""
     entity = AdaptiveTTSEntity(make_entry())
     entity.hass = hass
     override = VoiceOverride("stale", "en-US", "persistent-token")
@@ -51,7 +50,7 @@ async def test_failed_persistent_override_cleanup_neutralizes_storage(hass) -> N
     entity._persistent_voice_override = override
     entity._override_store = store
 
-    await entity._async_clear_failed_voice_override(override, SCOPE_PERSISTENT)
+    await entity._async_discard_stored_voice_override("malformed fields")
 
     assert entity.persistent_voice_override is None
     assert store.data == {}

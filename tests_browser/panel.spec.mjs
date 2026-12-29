@@ -93,6 +93,7 @@ test("routing panel loads real web component and tests a rule", async ({ page })
   expect(calls.at(-1)).toEqual({
     type: "adaptive_tts/routing_test",
     target_index: 0,
+    language: "en-US",
     rules: [
       {
         name: "Evening voice",
@@ -221,7 +222,7 @@ test("routing panel edits, reorders, and saves the exact visible rules", async (
 
   await page.locator("#save-rules").click();
   await expect(page.locator("#routing-status")).toHaveText(
-    "Routing rules saved. The Adaptive TTS entity is reloading with the new policy."
+    "Routing rules saved."
   );
   await expect(page.locator("#routing-status")).toHaveClass(/success/);
 
@@ -230,7 +231,9 @@ test("routing panel edits, reorders, and saves the exact visible rules", async (
       (call) => call.type === "adaptive_tts/routing_save"
     )
   );
+  expect(saveCall.base_rules.map(rule=>rule.id)).toEqual(["quiet","evening"]);
   expect(saveCall).toEqual({
+    base_rules: saveCall.base_rules,
     type: "adaptive_tts/routing_save",
     entity_id: "tts.browser_adaptive",
     rules: [

@@ -27,7 +27,7 @@ from custom_components.adaptive_tts.const import (
     SERVICE_CLEAR_VOICE_OVERRIDE,
     SERVICE_SET_VOICE_OVERRIDE,
 )
-from custom_components.adaptive_tts.routing_entity import RoutedAdaptiveTTSEntity
+from custom_components.adaptive_tts.tts import AdaptiveTTSEntity
 
 
 class OverrideRoutingProvider(TextToSpeechEntity):
@@ -101,7 +101,7 @@ async def test_persistent_manual_override_beats_routing_across_reload(
 
         assert entry.state is ConfigEntryState.LOADED
         original_entity = hass.data[DOMAIN][DATA_ENTITIES][entry.entry_id]
-        assert isinstance(original_entity, RoutedAdaptiveTTSEntity)
+        assert isinstance(original_entity, AdaptiveTTSEntity)
         assert original_entity.entity_id is not None
         entity_id = original_entity.entity_id
 
@@ -124,7 +124,7 @@ async def test_persistent_manual_override_beats_routing_across_reload(
 
         assert entry.state is ConfigEntryState.LOADED
         reloaded_entity = hass.data[DOMAIN][DATA_ENTITIES][entry.entry_id]
-        assert isinstance(reloaded_entity, RoutedAdaptiveTTSEntity)
+        assert isinstance(reloaded_entity, AdaptiveTTSEntity)
         assert reloaded_entity is not original_entity
         assert reloaded_entity.entity_id == entity_id
         assert reloaded_entity.persistent_voice_override is not None

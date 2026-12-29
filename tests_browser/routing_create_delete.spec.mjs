@@ -112,7 +112,7 @@ test("routing panel creates, updates conditions, deletes, and saves only visible
 
   await page.locator("#save-rules").click();
   await expect(page.locator("#routing-status")).toHaveText(
-    "Routing rules saved. The Adaptive TTS entity is reloading with the new policy."
+    "Routing rules saved."
   );
 
   const calls = await page.evaluate(() => window.__adaptiveTtsCalls);

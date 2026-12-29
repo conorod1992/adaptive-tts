@@ -11,17 +11,10 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.adaptive_tts.const import (
     ATTR_LANGUAGE,
     ATTR_VOICE,
-    CONF_QUIET_END,
-    CONF_QUIET_LANGUAGE,
-    CONF_QUIET_MODE,
-    CONF_QUIET_OPTION,
-    CONF_QUIET_START,
-    CONF_QUIET_VALUE,
     CONF_UNDERLYING_TTS_ENTITY,
     DATA_ENTITIES,
     DOMAIN,
 )
-from custom_components.adaptive_tts.helpers import entry_config
 from custom_components.adaptive_tts.services import _SET_SCHEMA
 from custom_components.adaptive_tts.tts import AdaptiveTTSEntity, async_setup_entry
 
@@ -29,18 +22,12 @@ from .test_tts import MockTTS
 
 
 def make_entry(*, options=None) -> MockConfigEntry:
-    """Create an Adaptive TTS entry with a voice quiet policy."""
+    """Create an Adaptive TTS entry with no routing policy."""
     return MockConfigEntry(
         domain=DOMAIN,
         title="Adaptive TTS",
         data={
             CONF_UNDERLYING_TTS_ENTITY: "tts.source",
-            CONF_QUIET_MODE: True,
-            CONF_QUIET_START: "23:00:00",
-            CONF_QUIET_END: "07:00:00",
-            CONF_QUIET_OPTION: "voice",
-            CONF_QUIET_LANGUAGE: "en-GB",
-            CONF_QUIET_VALUE: "whisper",
         },
         options=options or {},
     )
@@ -143,16 +130,3 @@ async def test_failed_malformed_store_remove_is_neutralized(hass) -> None:
     assert entity.persistent_voice_override is None
     assert store.remove_calls == 1
     assert store.saved == [{}]
-
-
-@pytest.mark.parametrize(
-    "options",
-    [
-        {CONF_QUIET_MODE: False},
-        {CONF_QUIET_OPTION: "style", CONF_QUIET_VALUE: "soft"},
-    ],
-)
-def test_irrelevant_quiet_language_is_removed_from_merged_config(options) -> None:
-    """Old voice-language data cannot leak into disabled/non-voice policy."""
-    config = entry_config(make_entry(options=options))
-    assert CONF_QUIET_LANGUAGE not in config

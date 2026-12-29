@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime, time
 from typing import Any
 
 from homeassistant.components.tts import TextToSpeechEntity
@@ -11,56 +10,65 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 
-from .const import (
-    CONF_QUIET_END,
-    CONF_QUIET_LANGUAGE,
-    CONF_QUIET_MODE,
-    CONF_QUIET_OPTION,
-    CONF_QUIET_START,
-    CONF_QUIET_VALUE,
-    DEFAULT_QUIET_END,
-    DEFAULT_QUIET_OPTION,
-    DEFAULT_QUIET_START,
-    DOMAIN,
-)
+from .const import CONF_BACKUP, CONF_UNDERLYING_TTS_ENTITY, DOMAIN, PROVIDER_KEYS
 
 
 def entry_config(entry: ConfigEntry) -> dict[str, Any]:
-    """Return canonical config entry data with options applied.
-
-    Quiet-hours keys are retained only as a compatibility shim for config entries
-    created before version 2. New and migrated entries do not expose these values,
-    so defaults keep the legacy runtime path safely disabled while old in-flight
-    policy snapshots can still be decoded.
-    """
-    config = {**entry.data, **entry.options}
-    config.setdefault(CONF_QUIET_MODE, False)
-    config.setdefault(CONF_QUIET_START, DEFAULT_QUIET_START)
-    config.setdefault(CONF_QUIET_END, DEFAULT_QUIET_END)
-    config.setdefault(CONF_QUIET_OPTION, DEFAULT_QUIET_OPTION)
-    config.setdefault(CONF_QUIET_VALUE, "")
-    if not config.get(CONF_QUIET_MODE) or config.get(CONF_QUIET_OPTION) != "voice":
-        config.pop(CONF_QUIET_LANGUAGE, None)
-    return config
+    """Return canonical config entry data with options applied."""
+    return {**entry.data, **entry.options}
 
 
-def parse_time(value: str | time) -> time:
-    """Parse a Home Assistant time selector value."""
-    if isinstance(value, time):
-        return value
-    return time.fromisoformat(value)
+def provider_errors(hass, values: dict, current: dict | None = None) -> dict:
+    """Check primary and backup, allowing an unchanged offline provider."""
+    errors = {}
+    primary = values[CONF_UNDERLYING_TTS_ENTITY]
+    for key in PROVIDER_KEYS:
+        provider_id = values.get(key)
+        if key == CONF_BACKUP and not provider_id:
+            continue
+        if key == CONF_BACKUP and provider_id == primary:
+            errors[key] = "same_provider"
+        elif is_adaptive_entity(hass, provider_id):
+            errors[key] = "recursive_provider"
+        elif (current or {}).get(key) != provider_id and get_tts_entity(
+            hass, provider_id
+        ) is None:
+            errors[key] = "provider_not_found"
+    return errors
 
 
-def is_time_in_range(now: datetime | time, start: str | time, end: str | time) -> bool:
-    """Return whether now is in a time range, including one crossing midnight."""
-    current = now.time() if isinstance(now, datetime) else now
-    start_time = parse_time(start)
-    end_time = parse_time(end)
-    if start_time == end_time:
-        return True
-    if start_time < end_time:
-        return start_time <= current < end_time
-    return current >= start_time or current < end_time
+def provider_options(hass: HomeAssistant, current: dict, changes: dict) -> dict:
+    """Keep stable registry identities alongside the human-readable entity IDs."""
+    options = dict(current)
+    registry = er.async_get(hass)
+    for key in PROVIDER_KEYS:
+        if key not in changes:
+            continue
+        entity_id = changes[key]
+        options[key] = entity_id
+        registry_key = f"{key}_registry_id"
+        options.pop(registry_key, None)
+        if entity_id and (item := registry.async_get(entity_id)):
+            options[registry_key] = item.id
+    return options
+
+
+def sync_provider_ids(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Follow a rename even if the integration was unloaded at the time."""
+    registry = er.async_get(hass)
+    config = entry_config(entry)
+    options = dict(entry.options)
+    for key in PROVIDER_KEYS:
+        if not (entity_id := config.get(key)):
+            continue
+        registry_key = f"{key}_registry_id"
+        if item := registry.async_get(config.get(registry_key) or entity_id):
+            if item.entity_id != entity_id:
+                options[key] = item.entity_id
+            if item.id != config.get(registry_key):
+                options[registry_key] = item.id
+    if options != entry.options:
+        hass.config_entries.async_update_entry(entry, options=options)
 
 
 def get_tts_entity(hass: HomeAssistant, entity_id: str) -> TextToSpeechEntity | None:
@@ -86,12 +94,3 @@ def selectable_tts_entities(hass: HomeAssistant) -> list[str]:
         if not is_adaptive_entity(hass, entity_id)
         and get_tts_entity(hass, entity_id) is not None
     )
-
-
-def preferred_quiet_option(supported_options: list[str] | None) -> str:
-    """Choose the most useful provider option for a legacy quiet override."""
-    options = supported_options or []
-    for candidate in ("voice", "style", "emotion"):
-        if candidate in options:
-            return candidate
-    return options[0] if options else "voice"

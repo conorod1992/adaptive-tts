@@ -1,21 +1,139 @@
 import "./adaptive-tts-panel.js";
 
+function languageName(code, locale) {
+  try {
+    const name = new Intl.DisplayNames([locale || "en"], { type: "language" }).of(code.replaceAll("_", "-"));
+    if (name && name !== code) return name + " (" + code + ")";
+  } catch {
+    /* Provider-specific codes may not be valid locales. */
+  }
+  return code;
+}
+
+async function loadConditionEditor(hass) {
+  // A direct visit can precede both HA's configuration translations and
+  // registration of ha-selector. Use HA's loader to import a native form.
+  await hass.loadFragmentTranslation?.("config");
+  if (customElements.get("ha-selector") || !window.loadCardHelpers) return;
+  const helpers = await window.loadCardHelpers();
+  const card = helpers.createCardElement({ type: "entities", entities: [] });
+  await card.constructor.getConfigElement?.();
+}
+
+function newId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
 class AdaptiveTtsRootPanel extends HTMLElement {
+  _loadId = 0;
+  _revision = 0;
+  _newVoices = new WeakSet();
+  _suggestedLanguages = new WeakSet();
+  _rules = [];
+  _collapsed = new Set();
+
+  _el(id) {
+    return this.shadowRoot.getElementById(id);
+  }
+
   set hass(value) {
     this._hass = value;
-    const existing = this.shadowRoot?.querySelector("adaptive-tts-panel");
-    if (existing) existing.hass = value;
-    if (this.isConnected && !this._loaded && !this._loading) void this._load();
-    for (const selector of this.shadowRoot?.querySelectorAll("ha-selector") || []) {
-      selector.hass = value;
+    if (!this.isConnected || !this.shadowRoot) return;
+    if (!this._loaded && !this._loading) void this._load();
+    for (const selector of this.shadowRoot.querySelectorAll("ha-selector")) selector.hass = value;
+    const tools = this.shadowRoot.querySelector("adaptive-tts-panel");
+    if (tools) tools.hass = value;
+    const state = value.states?.[this._engineMetadata?.status_entity];
+    if (state?.attributes?.reason && state !== this._sensorState) {
+      this._sensorState = state;
+      this._renderStatus(state.attributes);
+    }
+    const availability = this._availability();
+    if (this._entityId && this._available !== availability) {
+      this._available = availability;
+      void this._refreshMetadata(true);
     }
   }
 
+  _availability() {
+    // The wrapper may stay available via backup while the primary recovers.
+    const { underlying_entity_id, backup_entity_id } = this._engineMetadata || {};
+    return [this._entityId, underlying_entity_id, backup_entity_id]
+      .map((id) =>
+        !this._hass.states?.[id]
+          ? "absent"
+          : this._hass.states[id].state === "unavailable"
+            ? "offline"
+            : "ready",
+      )
+      .join("/");
+  }
+
+  _locationChanged = () => {
+    const requested = new URLSearchParams(location.search).get("config_entry");
+    if (
+      this._saving ||
+      location.pathname !== "/adaptive-tts" ||
+      !requested ||
+      !this._loaded ||
+      !this._entityId ||
+      requested === this._engineMetadata?.config_entry_id
+    )
+      return;
+    if (this._confirmLeave()) void this._load();
+  };
+
+  _draftProviderConflict(info) {
+    return (
+      (this._dirty || this._saving) &&
+      this._engineMetadata &&
+      (info.underlying_entity_id !== this._engineMetadata.underlying_entity_id ||
+        info.backup_entity_id !== this._engineMetadata.backup_entity_id)
+    );
+  }
+
+  _warnUnload = (event) => {
+    if (!this._dirty) return;
+    event.preventDefault();
+    event.returnValue = "";
+  };
+
+  _confirmLeave = () => !this._dirty || globalThis.confirm("Discard unsaved Adaptive TTS changes?");
+
+  _navigate = (event) => {
+    if (!this._dirty || !event.cancelable || event.hashChange || event.downloadRequest) return;
+    if (event.destination.url === location.href) return;
+    if (!this._confirmLeave()) event.preventDefault();
+    else this._dirty = false;
+  };
+
+  _linkClick = (event) => {
+    if (!this._dirty || event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey) return;
+    const anchor = event.composedPath().find((node) => node.href && node.target !== "_blank");
+    if (!anchor || anchor.href === location.href) return;
+    if (this._confirmLeave()) this._dirty = false;
+    else {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  };
+
   connectedCallback() {
     if (!this.shadowRoot) this._renderShell();
-    const existing = this.shadowRoot.querySelector("adaptive-tts-panel");
-    if (existing && this._hass) existing.hass = this._hass;
+    window.addEventListener("beforeunload", this._warnUnload);
+    window.addEventListener("location-changed", this._locationChanged);
+    window.addEventListener("click", this._linkClick, true);
+    window.navigation?.addEventListener("navigate", this._navigate);
     if (this._hass && !this._loaded && !this._loading) void this._load();
+  }
+
+  disconnectedCallback() {
+    window.removeEventListener("beforeunload", this._warnUnload);
+    window.removeEventListener("location-changed", this._locationChanged);
+    window.removeEventListener("click", this._linkClick, true);
+    window.navigation?.removeEventListener("navigate", this._navigate);
   }
 
   _renderShell() {
@@ -32,22 +150,12 @@ class AdaptiveTtsRootPanel extends HTMLElement {
         .routing-page { max-width: 1040px; margin: 0 auto; padding: 24px 24px 0; }
         ha-card { overflow: hidden; }
         .routing-shell { padding: 28px; }
-        .page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; margin-bottom: 22px; }
-        .eyebrow {
-          margin-bottom: 5px; color: var(--primary-color); font-size: 11px;
-          font-weight: 700; letter-spacing: .08em; text-transform: uppercase;
-        }
         h2 { margin: 0; font-size: 24px; line-height: 1.25; font-weight: 600; }
         h3 { margin: 0; font-size: 17px; font-weight: 600; }
         p { line-height: 1.5; }
         .intro, .help { color: var(--secondary-text-color); }
         .intro { max-width: 760px; margin: 8px 0 0; }
         .help { font-size: 13px; line-height: 1.45; margin: 6px 0 0; }
-        .toolbar {
-          display: grid; grid-template-columns: minmax(260px, 1fr) auto; gap: 16px;
-          align-items: end; padding: 18px; border: 1px solid var(--divider-color);
-          border-radius: 12px; background: var(--secondary-background-color);
-        }
         label.field { display: flex; flex-direction: column; gap: 7px; font-size: 13px; color: var(--secondary-text-color); }
         .field-label { color: var(--primary-text-color); font-weight: 500; }
         select, input[type="text"] {
@@ -74,16 +182,6 @@ class AdaptiveTtsRootPanel extends HTMLElement {
         button.icon { min-width: 40px; padding: 8px 11px; font-size: 16px; }
         button[disabled] { opacity: .45; cursor: default; }
         #add-rule { white-space: nowrap; }
-        .precedence {
-          display: grid; grid-template-columns: auto 1fr; gap: 12px; align-items: start;
-          margin: 14px 0 0; padding: 14px 16px; border-radius: 10px;
-          background: var(--routing-accent-soft); border: 1px solid var(--routing-border); font-size: 13px;
-        }
-        .precedence-badge {
-          padding: 3px 8px; border-radius: 999px; color: var(--primary-color);
-          background: var(--card-background-color); font-size: 11px; font-weight: 700;
-          letter-spacing: .04em; text-transform: uppercase;
-        }
         .rules { display: grid; gap: 18px; margin-top: 22px; }
         .rule {
           overflow: hidden; border: 1px solid var(--divider-color); border-radius: 14px;
@@ -102,8 +200,6 @@ class AdaptiveTtsRootPanel extends HTMLElement {
           height: 28px; padding: 0 10px; border-radius: 999px; color: var(--primary-color);
           background: var(--routing-accent-soft); font-size: 12px; font-weight: 700;
         }
-        .rule-title { min-width: 0; }
-        .rule-title input { margin-top: 2px; font-size: 15px; font-weight: 500; }
         .rule-head-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; justify-content: flex-end; }
         .enabled {
           display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 11px;
@@ -111,10 +207,10 @@ class AdaptiveTtsRootPanel extends HTMLElement {
           font-size: 13px; font-weight: 500;
         }
         .enabled input { width: 16px; height: 16px; accent-color: var(--primary-color); }
-        .rule-actions { display: flex; gap: 6px; }
+        .rule-actions { display: flex; flex-wrap:wrap; gap: 6px; }
         .rule-body { display: grid; gap: 20px; padding: 20px; }
         .voice-section {
-          display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px;
+          display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 16px;
           padding: 16px; border-radius: 10px; background: var(--secondary-background-color);
         }
         .section-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 5px; }
@@ -122,7 +218,6 @@ class AdaptiveTtsRootPanel extends HTMLElement {
           padding: 17px; border: 1px solid var(--divider-color); border-radius: 10px;
           background: var(--card-background-color);
         }
-        .conditions-title { font-size: 15px; font-weight: 600; }
         .condition-host {
           margin-top: 14px; padding: 12px; border-radius: 8px;
           background: var(--secondary-background-color);
@@ -132,315 +227,786 @@ class AdaptiveTtsRootPanel extends HTMLElement {
           border-radius: 12px; color: var(--secondary-text-color); text-align: center;
           background: var(--secondary-background-color);
         }
-        .actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
         .routing-test-actions {
-          margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--divider-color);
+          display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--divider-color);
         }
         .save-bar {
           display: flex; align-items: center; justify-content: space-between; gap: 14px;
           margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--divider-color);
         }
-        .save-bar .actions { margin: 0; }
         .status { font-size: 13px; color: var(--secondary-text-color); }
         .error { color: var(--error-color); white-space: pre-wrap; }
         .success { color: var(--success-color, var(--primary-color)); }
         @media (max-width: 760px) {
           .routing-page { padding: 12px 12px 0; }
-          .routing-shell { padding: 18px; }
-          .page-head { display: block; }
-          .toolbar, .voice-section, .rule-head { grid-template-columns: 1fr; }
-          .rule-head-actions { justify-content: flex-start; }
-          .rule-actions { flex-wrap: wrap; }
           .save-bar { align-items: flex-start; flex-direction: column; }
         }
         @media (max-width: 480px) {
           .rule-identity { grid-template-columns: 1fr; }
           .priority { justify-self: start; }
-          .rule-head-actions { display: grid; grid-template-columns: 1fr; width: 100%; }
+          .rule-head-actions { width: 100%; }
+          .rule-head, .rule-body, .voice-section, .conditions { padding: 12px; }
+          .condition-host { padding: 6px; }
+          .rule-head { gap: 12px; }
+          .active { gap: 12px; }
+          .routing-shell h2 { font-size: 20px; }
           .rule-actions { width: 100%; }
           .rule-actions button { flex: 1; }
         }
+        :host { overflow-wrap: anywhere; }
+        [hidden] { display: none !important; }
+        header { position:sticky; top:0; z-index:3; display:flex; align-items:center; gap:8px; padding: 6px 16px;
+          color:var(--app-header-text-color, var(--primary-text-color));
+          background:var(--app-header-background-color, var(--card-background-color));
+          border-bottom:1px solid var(--divider-color); }
+        header button { font-size:22px; background:transparent; color:inherit; padding:6px; min-width:40px; }
+        header h1 { font-size:20px; font-weight:500; margin:0; }
+        header #refresh { margin-inline-start:auto; }
+        .routing-page { display:grid; gap:18px; grid-template-columns:minmax(0,1fr); padding-bottom:30px; }
+        ha-card { display:block; background:var(--card-background-color); border-radius:var(--ha-card-border-radius,12px); }
+        .settings, .active { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr)); gap:18px; }
+        .active { margin:20px 0; }
+        .active strong { display:block; font-size:18px; margin:5px 0; }
+        .active .help { margin:0; }
+        #issues { white-space:pre-line; color:var(--error-color); }
+        #last { margin-bottom:12px; }
+        details { padding:14px 0 0; border-top:1px solid var(--divider-color); }
+        summary { cursor:pointer; font-weight:500; }
+        details .settings { margin-top:14px; }
+        select { text-overflow:ellipsis; }
+        .tools { display:flex; gap:10px; align-items:end; flex-wrap:wrap; margin-top:16px; }
+        .tools label { min-width:0; flex:auto; }
+        .rule-body, .rule, .rule-identity, .conditions, .voice-section, .field { min-width:0; }
+        .rule-body { grid-template-columns: minmax(210px, 30%) minmax(0,1fr); }
+        .condition-host { overflow:auto; }
+        .save-bar { position:sticky; bottom:0; z-index:2; background:var(--card-background-color); padding-bottom:12px; }
+        #editor { overflow:visible; }
+        .warn { color:var(--warning-color, #b56200); font-size:13px; }
+        @media(max-width:850px) {
+          .rule-body, .rule-head { grid-template-columns: minmax(0,1fr); }
+          .rule-head-actions { justify-content:flex-start; }
+          .routing-shell { padding:16px; }
+          .tools label { flex-basis:100%; }
+          .save-bar { gap:8px; }
+        }
       </style>
-      <div class="routing-page">
-        <ha-card>
-          <div class="routing-shell">
-            <div class="page-head">
-              <div>
-                <div class="eyebrow">Adaptive TTS</div>
-                <h2>Conditional Voice Routing</h2>
-                <p class="intro">Build an ordered voice policy from Home Assistant conditions. Rules are evaluated from top to bottom and the <strong>first matching enabled rule</strong> is used.</p>
+      <header>
+        <button id="menu" aria-label="Menu" title="Menu">☰</button>
+        <button id="back" aria-label="Back" title="Back to integrations">←</button>
+        <h1>Adaptive TTS</h1>
+        <button id="refresh" title="Reload settings" aria-label="Reload settings">↻</button>
+      </header>
+      <main class="routing-page">
+        <ha-card class="routing-shell">
+          <label class="field"><span class="field-label">Adaptive TTS entity</span>
+            <select id="routing-engine" disabled></select>
+          </label>
+          <div id="selection" hidden>
+            <div class="active">
+              <div><span class="help">Active voice · default request</span><strong id="active-voice"></strong><span id="reason"></span></div>
+              <div><span class="help">Next request</span><strong id="pending"></strong></div>
+              <div><span class="help">Persistent override</span><strong id="persistent"></strong><span id="expiry"></span></div>
+            </div>
+            <div id="last" class="help"></div>
+            <p id="issues" role="status"></p>
+            <details>
+              <summary>Speech providers</summary>
+              <div class="settings">
+                <label class="field">Primary provider<select id="primary"></select></label>
+                <label class="field">Backup provider<select id="backup"></select></label>
               </div>
-            </div>
-            <div class="toolbar">
-              <label class="field"><span class="field-label">Adaptive TTS entity</span>
-                <select id="routing-engine"></select>
-                <span class="help">Rules are stored per Adaptive TTS entity and use voices exposed by its wrapped provider.</span>
-              </label>
-              <button id="add-rule" class="secondary">+ Add rule</button>
-            </div>
-            <div class="precedence">
-              <span class="precedence-badge">Priority</span>
-              <span>A manual next-response or continuous voice override always wins. When that override ends, matching routing rules take effect automatically.</span>
-            </div>
-            <div id="rules" class="rules"></div>
-            <div class="save-bar">
-              <div class="actions"><button id="save-rules">Save routing rules</button></div>
-              <span id="routing-status" class="status" role="status"></span>
-            </div>
+              <p class="help">A backup receives the text if synthesis fails before audio starts. It uses its own voice. Changing the primary clears provider-specific overrides and keeps your rules. Save below to apply changes.</p>
+            </details>
           </div>
         </ha-card>
-      </div>
-      <adaptive-tts-panel></adaptive-tts-panel>`;
-
-    this.shadowRoot.getElementById("routing-engine").addEventListener("change", () => void this._engineChanged());
-    this.shadowRoot.getElementById("add-rule").addEventListener("click", () => void this._addRule());
-    this.shadowRoot.getElementById("save-rules").addEventListener("click", () => void this._save());
+        <ha-card class="routing-shell" id="editor">
+          <h2>Conditional voice routing</h2>
+          <p class="intro">The first matching enabled rule wins. Manual overrides take priority over rules.</p>
+          <div id="actions" class="tools" hidden>
+            <label class="field" id="copy-label">Copy rules from<select id="copy-source"></select></label>
+            <button id="copy" class="secondary">Append rules</button>
+            <button id="add-rule">+ Add rule</button>
+          </div>
+          <div id="rules" class="rules"></div>
+          <div class="save-bar">
+            <button id="save-rules" disabled>Save routing rules</button>
+            <span id="routing-status" class="status" role="status"></span>
+          </div>
+        </ha-card>
+        <div id="tools"></div>
+      </main>`;
+    this._el("routing-engine").onchange = () => void this._switch(this._el("routing-engine").value);
+    this._el("menu").onclick = () =>
+      this.dispatchEvent(new CustomEvent("hass-toggle-menu", { bubbles: true, composed: true }));
+    this._el("back").onclick = () => {
+      if (!this._confirmLeave()) return;
+      this._dirty = false;
+      history.pushState(null, "", "/config/integrations/integration/adaptive_tts");
+      window.dispatchEvent(new CustomEvent("location-changed"));
+    };
+    this._el("refresh").onclick = () => {
+      if (!this._saving && !this._loading && this._confirmLeave()) void this._load();
+    };
+    this._el("add-rule").onclick = () => this._addRule();
+    this._el("save-rules").onclick = () => void this._save();
+    this._el("copy").onclick = () => void this._copy();
+    this._el("primary").onchange = () => {
+      this._changed("Save to change the primary provider. Check the rules for compatible voices.");
+      this._renderRules();
+    };
+    this._el("backup").onchange = () => this._changed();
   }
-
   async _load() {
-    if (!this._hass || this._loading) return;
     this._loading = true;
+    const id = ++this._loadId;
+    this._el("routing-engine").disabled = true;
+    this._reset();
     this._setStatus("Loading…");
     try {
-      this._info = await this._hass.callWS({ type: "adaptive_tts/info" });
-      const engines = this._info.engines.filter((item) => item.is_adaptive);
-      const select = this.shadowRoot.getElementById("routing-engine");
-      select.replaceChildren();
-      for (const engine of engines) {
-        const option = document.createElement("option");
-        option.value = engine.engine_id;
-        option.textContent = `${engine.name}${engine.available === false ? " — unavailable" : ""}`;
-        select.append(option);
+      try {
+        await loadConditionEditor(this._hass);
+      } catch {
+        // Keep provider settings and the rest of each rule editable.
       }
-      const enabled = engines.length > 0;
-      select.disabled = !enabled;
-      this.shadowRoot.getElementById("add-rule").disabled = !enabled;
-      this.shadowRoot.getElementById("save-rules").disabled = !enabled;
-      if (!enabled) {
-        this._rules = [];
-        this._renderRules();
-        this._setStatus("Create an Adaptive TTS entity before adding routing rules.", true);
+      const data = await this._hass.callWS({ type: "adaptive_tts/info" });
+      if (id !== this._loadId) return;
+      this._info = data;
+      this._loaded = true;
+      const engines = data.engines.filter((item) => item.is_adaptive);
+      const select = this._el("routing-engine");
+      select.replaceChildren();
+      for (const item of engines) {
+        select.append(
+          new Option(item.name + (item.available === false ? " — unavailable" : ""), item.engine_id),
+        );
+      }
+      if (!engines.length) {
+        this._setStatus("Create an Adaptive TTS entity before adding routing rules.");
         return;
       }
-      const available = engines.find((item) => item.available !== false);
-      if (available) select.value = available.engine_id;
-      await this._engineChanged();
+      select.disabled = false;
+      const requested = new URLSearchParams(location.search).get("config_entry");
+      const selected = requested
+        ? engines.find((item) => item.config_entry_id === requested)
+        : engines.find((item) => item.available !== false) || engines[0];
+      if (!selected) {
+        select.prepend(new Option("Choose an entity", ""));
+        select.value = "";
+        this._setStatus("This configuration entry is unavailable. Choose another entity.", true);
+        return;
+      }
+      select.value = selected.engine_id;
+      await this._switch(selected.engine_id);
+    } catch (error) {
+      if (id !== this._loadId) return;
       this._loaded = true;
-    } catch (err) {
-      this._setStatus(this._errorText(err), true);
+      this._setStatus(this._errorText(error) + " Use Reload settings to retry.", true);
     } finally {
       this._loading = false;
     }
   }
 
-  async _engineChanged() {
-    const entityId = this.shadowRoot.getElementById("routing-engine").value;
+  _reset() {
+    this._entityId = null;
+    this._engineMetadata = null;
+    this._sensorState = null;
+    this._rules = [];
+    this._dirty = false;
+    this._collapsed.clear();
+    this._voices = new Map();
+    this._el("selection").hidden = true;
+    this._el("actions").hidden = true;
+    this._el("save-rules").disabled = true;
+    this._el("rules").replaceChildren();
+    this._el("tools").replaceChildren();
+  }
+
+  async _switch(entityId) {
+    const select = this._el("routing-engine");
+    if (
+      this._saving ||
+      (this._dirty && !globalThis.confirm("Discard unsaved routing changes and switch Adaptive TTS entity?"))
+    ) {
+      select.value = this._entityId;
+      return;
+    }
+    const id = ++this._loadId;
+    this._reset();
     if (!entityId) return;
     this._setStatus("Loading rules…");
     try {
-      const [rules, metadata] = await Promise.all([
+      const known = this._info.engines.find((item) => item.engine_id === entityId);
+      const [result, metadata] = await Promise.all([
         this._hass.callWS({ type: "adaptive_tts/routing_get", entity_id: entityId }),
-        this._hass.callWS({ type: "adaptive_tts/engine", engine_id: entityId }),
+        this._hass.callWS({ type: "adaptive_tts/engine", engine_id: entityId }).catch(() => known),
       ]);
-      this._rules = (rules.rules || []).map((rule) => ({ ...rule, conditions: structuredClone(rule.conditions || []) }));
-      this._engineMetadata = metadata;
-      this._dirty = false;
-      await this._renderRules();
+      if (this._loadId !== id) return;
+      if (!Array.isArray(result.rules)) throw new Error("Cannot read the stored rules.");
+      this._base = structuredClone(result.rules);
+      this._rules = structuredClone(result.rules);
+      this._engineMetadata = { ...known, ...metadata };
+      this._entityId = entityId;
+      this._available = this._availability();
+      const entry = this._engineMetadata.config_entry_id;
+      if (entry) {
+        const url = new URL(location.href);
+        url.searchParams.set("config_entry", entry);
+        history.replaceState(history.state, "", url);
+      }
+      this._renderStatus(this._engineMetadata.status);
+      this._renderProviders();
+      this._el("selection").hidden = false;
+      this._el("actions").hidden = false;
+      this._el("save-rules").disabled = false;
+      this._renderRules();
+      this._mountTools();
       this._setStatus("Rules loaded.");
     } catch (err) {
-      this._setStatus(this._errorText(err), true);
+      if (id !== this._loadId) return;
+      this._reset();
+      this._setStatus(this._errorText(err) + " Use Reload settings to retry.", true);
     }
   }
 
-  async _addRule() {
-    if (!this._engineMetadata) return;
-    const language = this._engineMetadata.default_language || this._engineMetadata.supported_languages?.[0] || "";
-    const voices = await this._voicesFor(language);
+  _mountTools() {
+    const tools = document.createElement("adaptive-tts-panel");
+    const { underlying_entity_id, backup_entity_id } = this._engineMetadata;
+    const ids = [this._entityId, underlying_entity_id, backup_entity_id].filter(Boolean);
+    tools.context = {
+      backup: backup_entity_id,
+      engines: ids
+        .map((id) =>
+          id === this._entityId
+            ? this._engineMetadata
+            : this._info.engines.find((item) => item.engine_id === id),
+        )
+        .filter(Boolean),
+      pipelines: (this._info.pipelines || []).filter((item) => ids.includes(item.tts_engine)),
+    };
+    this._el("tools").replaceChildren(tools);
+    tools.hass = this._hass;
+    tools.addEventListener("override-changed", () => void this._refreshMetadata());
+  }
+
+  async _refreshMetadata(availabilityChanged = false) {
+    const id = this._loadId;
+    const ticket = (this._metadataTicket = Symbol());
+    try {
+      const info = await this._hass.callWS({ type: "adaptive_tts/engine", engine_id: this._entityId });
+      if (id !== this._loadId || ticket !== this._metadataTicket) return;
+      if (this._draftProviderConflict(info)) {
+        this._setStatus("Providers changed elsewhere. Review your edits before reloading.", true);
+        return;
+      }
+      this._engineMetadata = info;
+      this._available = this._availability();
+      this._renderStatus(info.status);
+      if (availabilityChanged) this._el("tools").firstElementChild?.refreshProvider?.();
+      this._voices.clear();
+      if (!this._dirty) {
+        this._renderProviders();
+        this._renderRules();
+      }
+      return true;
+    } catch {
+      /* An entry may still be reloading. Preserve the draft. */
+    }
+  }
+
+  _renderStatus(status = {}) {
+    const voice = (item) =>
+      item?.voice
+        ? [item.voice, item.language && languageName(item.language, this._hass.language)]
+            .filter(Boolean)
+            .join(" · ")
+        : "None";
+    this._el("active-voice").textContent = status.voice
+      ? voice(status)
+      : status.reason === "Unavailable"
+        ? "Unavailable"
+        : "Provider default";
+    this._el("reason").textContent = [status.reason, status.rule, status.provider]
+      .filter(Boolean)
+      .join(" · ");
+    this._el("pending").textContent = voice(status.next_request);
+    this._el("persistent").textContent = voice(status.persistent);
+    this._el("expiry").textContent = status.persistent?.until
+      ? "Until " + new Date(status.persistent.until).toLocaleString()
+      : "";
+    this._el("last").textContent = status.last
+      ? "Last synthesis · " +
+        [status.last.voice || "Provider default", status.last.provider, status.last.reason, status.last.rule]
+          .filter(Boolean)
+          .join(" · ")
+      : "";
+    this._el("issues").textContent = [
+      this._engineMetadata.primary_available === false
+        ? "Primary provider unavailable. Saved voice IDs are preserved."
+        : "",
+      status.suspended ? "Override suspended. " + status.suspended : "",
+      ...Object.entries(status.rule_errors || {}).map(([name, error]) => name + " — " + error),
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  _renderProviders() {
+    const providers = this._info.engines.filter((item) => !item.is_adaptive);
+    const meta = this._engineMetadata;
+    for (const [id, value] of [
+      ["primary", meta.underlying_entity_id],
+      ["backup", meta.backup_entity_id],
+    ]) {
+      const select = this._el(id);
+      select.replaceChildren();
+      if (id === "backup") select.append(new Option("None", ""));
+      for (const provider of providers)
+        select.append(new Option(provider.name + " · " + provider.engine_id, provider.engine_id));
+      if (value && !providers.some((item) => item.engine_id === value))
+        select.append(new Option(value + " — unavailable", value));
+      select.value = value || "";
+    }
+    const copy = this._el("copy-source");
+    copy.replaceChildren();
+    for (const item of this._info.engines) {
+      if (item.is_adaptive && item.engine_id !== this._entityId)
+        copy.append(new Option(item.name, item.engine_id));
+    }
+    this._el("copy-label").hidden = this._el("copy").hidden = !copy.options.length;
+    this._el("copy").disabled = false;
+  }
+
+  _changed(message = "Unsaved changes.") {
+    this._dirty = true;
+    this._revision++;
+    this._setStatus(message);
+    for (const result of this.shadowRoot.querySelectorAll(".test-condition-result")) result.textContent = "";
+  }
+
+  async _copy() {
+    const id = this._loadId;
+    const button = this._el("copy");
+    button.disabled = true;
+    try {
+      const source = this._el("copy-source").value;
+      const { rules } = await this._hass.callWS({ type: "adaptive_tts/routing_get", entity_id: source });
+      if (id !== this._loadId) return;
+      if (!rules.length) return this._setStatus("The selected entity has no rules.");
+      if (rules.length + this._rules.length > 50) throw new Error("Copying would exceed 50 rules.");
+      this._rules.push(...structuredClone(rules).map((rule) => ({ ...rule, id: newId() })));
+      this._changed("Rules copied. Review voices and save to apply.");
+      this._renderRules();
+    } catch (err) {
+      if (id === this._loadId) this._setStatus(this._errorText(err), true);
+    } finally {
+      if (id === this._loadId) button.disabled = false;
+    }
+  }
+
+  _addRule() {
+    if (!this._entityId || this._rules.length >= 50) return;
+    const info = this._provider();
+    const language = info.default_language || info.supported_languages?.[0] || "";
     this._rules.push({
-      id: globalThis.crypto?.randomUUID?.() || `rule-${Date.now()}-${Math.random().toString(16).slice(2)}`,
-      name: `Routing rule ${this._rules.length + 1}`,
+      id: newId(),
+      name: "Routing rule " + (this._rules.length + 1),
       enabled: true,
       conditions: [],
-      language,
-      voice: voices[0]?.voice_id || "",
+      language: language || null,
+      voice: "",
+      ...(language ? { match_language: language.replaceAll("_", "-").split("-")[0] } : {}),
     });
-    this._dirty = true;
-    await this._renderRules();
-    this._setStatus("New rule added. Add at least one condition, choose a voice, then save.");
+    this._newVoices.add(this._rules.at(-1));
+    this._suggestedLanguages.add(this._rules.at(-1));
+    this._changed("New rule added. Set its conditions and save.");
+    this._renderRules();
   }
 
-  async _voicesFor(language) {
-    if (!language) return [];
-    const entityId = this.shadowRoot.getElementById("routing-engine").value;
-    const info = await this._hass.callWS({ type: "adaptive_tts/engine", engine_id: entityId, language });
-    return info.voices || [];
+  _provider() {
+    const id = this._el("primary").value;
+    if (!id || id === this._engineMetadata.underlying_entity_id) return this._engineMetadata;
+    return this._info.engines.find((item) => item.engine_id === id) || {};
   }
-
-  async _renderRules() {
-    const container = this.shadowRoot.getElementById("rules");
+  _renderRules() {
+    const container = this._el("rules");
     container.replaceChildren();
-    if (!this._rules?.length) {
+    const add = this._el("add-rule");
+    add.textContent = this._rules.length ? "+ Add rule" : "+ Add first rule";
+    add.disabled = this._rules.length >= 50;
+    if (!this._rules.length) {
       const empty = document.createElement("div");
       empty.className = "empty";
-      empty.innerHTML = "<strong>No routing rules yet.</strong><br>Add a rule to automatically choose a voice from Home Assistant conditions.";
+      empty.textContent = "No routing rules yet. Add one to choose a voice using Home Assistant conditions.";
       container.append(empty);
       return;
     }
+    // Append synchronously. A late catalogue can only update its own attached card.
+    this._rules.forEach((rule, index) => this._renderCard(container, rule, index));
+  }
 
-    for (let index = 0; index < this._rules.length; index += 1) {
-      const rule = this._rules[index];
-      const card = document.createElement("div");
-      card.className = `rule${rule.enabled === false ? " disabled" : ""}`;
-      card.innerHTML = `
-        <div class="rule-head">
-          <div class="rule-identity">
-            <span class="priority">Priority ${index + 1}</span>
-            <label class="field rule-title"><span class="field-label">Rule name</span><input class="rule-name" type="text" maxlength="100"></label>
-          </div>
-          <div class="rule-head-actions">
-            <label class="enabled"><input class="rule-enabled" type="checkbox" ${rule.enabled === false ? "" : "checked"}> Enabled</label>
-            <div class="rule-actions">
-              <button class="secondary icon move-up" title="Move rule up" aria-label="Move rule up" ${index === 0 ? "disabled" : ""}>↑</button>
-              <button class="secondary icon move-down" title="Move rule down" aria-label="Move rule down" ${index === this._rules.length - 1 ? "disabled" : ""}>↓</button>
-              <button class="secondary danger delete-rule">Delete</button>
-            </div>
+  _renderCard(container, rule, index) {
+    const card = document.createElement("section");
+    card.className = "rule";
+    container.append(card);
+    if (!rule || typeof rule !== "object" || Array.isArray(rule)) {
+      card.textContent = "Unreadable rule " + (index + 1) + " ";
+      const remove = document.createElement("button");
+      remove.textContent = "Remove invalid rule";
+      remove.onclick = () => this._delete(index);
+      card.append(remove);
+      return;
+    }
+    card.innerHTML = `
+      <div class="rule-head">
+        <div class="rule-identity">
+          <span class="priority">Priority ${index + 1}</span>
+          <label class="field"><span class="field-label">Rule name</span><input class="rule-name" type="text" maxlength="100"></label>
+        </div>
+        <div class="rule-head-actions">
+          <label class="enabled"><input class="rule-enabled" type="checkbox"> Enabled</label>
+          <div class="rule-actions">
+            <button class="secondary collapse"></button>
+            <button class="secondary icon move-up" aria-label="Move rule up" title="Move rule up">↑</button>
+            <button class="secondary icon move-down" aria-label="Move rule down" title="Move rule down">↓</button>
+            <button class="secondary danger delete-rule">Delete</button>
           </div>
         </div>
-        <div class="rule-body">
-          <div class="voice-section">
-            <label class="field"><span class="field-label">Language</span><select class="rule-language"></select><span class="help">Language used when this rule wins.</span></label>
-            <label class="field"><span class="field-label">Voice</span><select class="rule-voice"></select><span class="help">Voice applied when this is the highest-priority matching rule.</span></label>
+      </div>
+      <div class="rule-body">
+        <div class="voice-section">
+          <label class="field">When the incoming language is
+            <input type="text" class="match-language" placeholder="Any language" maxlength="64">
+            <datalist></datalist>
+            <span class="help">Use en for all English varieties or en-GB for British English. Leave blank for any language.</span>
+          </label>
+          <label class="field">Speak in<select class="rule-language"></select></label>
+          <label class="field">Voice<span class="voice-host"></span><span class="warn"></span></label>
+          <label><input type="checkbox" class="respect-voice"> Skip when a voice was requested</label>
+          <label class="field">Speed<input class="speed" type="text" maxlength="64" placeholder="Provider default"></label>
+          <label class="field">Style<input class="style" type="text" maxlength="100" placeholder="Provider default"></label>
+        </div>
+        <div class="conditions">
+          <div class="section-heading"><h3>Conditions</h3></div>
+          <p class="help">All enabled conditions must match. Combine conditions with AND, OR or NOT.</p>
+          <div class="condition-host"></div>
+          <div class="routing-test-actions">
+            <button class="secondary test-conditions" type="button">Test conditions</button>
+            <span class="status test-condition-result" role="status"></span>
           </div>
-          <div class="conditions">
-            <div class="section-heading"><div class="conditions-title">Conditions</div><span class="help">All top-level conditions must be true</span></div>
-            <p class="help">Use Home Assistant's native condition editor. You can add multiple conditions and AND / OR / NOT building blocks.</p>
-            <div class="condition-host"></div>
-          </div>
-        </div>`;
+        </div>
+      </div>`;
+    const q = (key) => card.querySelector("." + key);
+    const enabled = q("rule-enabled");
+    enabled.checked = rule.enabled !== false;
+    card.classList.toggle("disabled", !enabled.checked);
+    enabled.onchange = () => {
+      rule.enabled = enabled.checked;
+      card.classList.toggle("disabled", !enabled.checked);
+      this._changed();
+    };
+    q("rule-name").value = rule.name || "";
+    q("rule-name").oninput = (event) => {
+      rule.name = event.target.value;
+      this._changed();
+    };
+    q("move-up").disabled = index === 0;
+    q("move-down").disabled = index === this._rules.length - 1;
+    q("move-up").onclick = () => this._move(index, -1);
+    q("move-down").onclick = () => this._move(index, 1);
+    q("delete-rule").onclick = () => this._delete(index);
+    q("test-conditions").onclick = () => void this._testRoutingConditions(index, card);
 
-      card.querySelector(".rule-name").value = rule.name || "";
-      const enabled = card.querySelector(".rule-enabled");
-      enabled.addEventListener("change", () => { rule.enabled = enabled.checked; this._dirty = true; card.classList.toggle("disabled", !enabled.checked); this._setStatus("Unsaved changes."); });
-      const name = card.querySelector(".rule-name");
-      name.addEventListener("input", () => { rule.name = name.value; this._dirty = true; this._setStatus("Unsaved changes."); });
-      card.querySelector(".move-up").addEventListener("click", () => void this._move(index, -1));
-      card.querySelector(".move-down").addEventListener("click", () => void this._move(index, 1));
-      card.querySelector(".delete-rule").addEventListener("click", () => void this._delete(index));
+    const collapse = () => {
+      const hidden = this._collapsed.has(rule.id);
+      q("rule-body").hidden = hidden;
+      q("collapse").textContent = hidden ? "Expand" : "Collapse";
+      q("collapse").setAttribute("aria-expanded", String(!hidden));
+    };
+    q("collapse").onclick = () => {
+      if (!this._collapsed.delete(rule.id)) this._collapsed.add(rule.id);
+      collapse();
+    };
+    collapse();
 
-      const language = card.querySelector(".rule-language");
-      for (const item of this._engineMetadata.supported_languages || []) {
-        const option = document.createElement("option");
-        option.value = item;
-        option.textContent = item;
-        language.append(option);
-      }
-      language.value = rule.language || this._engineMetadata.default_language || language.options[0]?.value || "";
-      rule.language = language.value;
-
-      const voice = card.querySelector(".rule-voice");
-      await this._populateVoices(voice, language.value, rule.voice);
-      rule.voice = voice.value;
-      language.addEventListener("change", async () => {
-        rule.language = language.value;
-        await this._populateVoices(voice, language.value, null);
-        rule.voice = voice.value;
-        this._dirty = true;
-        this._setStatus("Unsaved changes.");
-      });
-      voice.addEventListener("change", () => { rule.voice = voice.value; this._dirty = true; this._setStatus("Unsaved changes."); });
-
-      const selector = document.createElement("ha-selector");
-      selector.hass = this._hass;
-      selector.selector = { condition: {} };
-      selector.value = rule.conditions || [];
-      selector.addEventListener("value-changed", (event) => {
-        rule.conditions = event.detail.value || [];
-        this._dirty = true;
-        this._setStatus("Unsaved changes.");
-      });
-      card.querySelector(".condition-host").append(selector);
-      container.append(card);
+    const info = this._provider();
+    const language = q("rule-language");
+    const languages = info.supported_languages || [];
+    const suggestions = card.querySelector("datalist");
+    suggestions.id = "locales-" + index;
+    q("match-language").setAttribute("list", suggestions.id);
+    for (const code of new Set(
+      languages.flatMap((item) => [item.replaceAll("_", "-").split("-")[0], item]),
+    )) {
+      suggestions.append(new Option(languageName(code, this._hass.language), code));
     }
+    language.append(new Option("Incoming language", ""));
+    for (const code of languages) language.append(new Option(languageName(code, this._hass.language), code));
+    if (rule.language && !languages.includes(rule.language))
+      language.append(new Option(rule.language + " — unavailable", rule.language));
+    language.value = rule.language || "";
+    language.onchange = () => {
+      if (language.value && this._suggestedLanguages.has(rule)) {
+        rule.match_language = language.value.replaceAll("_", "-").split("-")[0];
+        q("match-language").value = rule.match_language;
+      }
+      rule.language = language.value || null;
+      rule.voice = "";
+      this._newVoices.add(rule);
+      this._changed();
+      void this._populateVoices(card, rule);
+    };
+    void this._populateVoices(card, rule);
+    for (const key of ["match_language", "speed", "style"]) {
+      const field = q(key.replace("_", "-"));
+      field.value = rule[key] ?? "";
+      if (
+        key !== "match_language" &&
+        info.supported_options &&
+        !info.supported_options.includes(key) &&
+        !rule[key]
+      )
+        field.parentElement.hidden = true;
+      if (key === "match_language") {
+        field.onchange = () => {
+          if (!rule.language) void this._populateVoices(card, rule);
+        };
+      }
+      field.oninput = () => {
+        if (key === "match_language") this._suggestedLanguages.delete(rule);
+        const value = field.value.trim();
+        if (!value) delete rule[key];
+        else rule[key] = key === "speed" && Number.isFinite(Number(value)) ? Number(value) : value;
+        this._changed();
+      };
+    }
+    q("respect-voice").checked = Boolean(rule.respect_voice);
+    q("respect-voice").onchange = (event) => {
+      rule.respect_voice = event.target.checked;
+      this._changed();
+    };
+    if (!customElements.get("ha-selector")) {
+      q("condition-host").textContent =
+        "The Home Assistant condition editor could not load. Reload settings to try again.";
+      return;
+    }
+    const selector = document.createElement("ha-selector");
+    selector.hass = this._hass;
+    selector.selector = { condition: {} };
+    selector.value = structuredClone(rule.conditions || []);
+    selector.addEventListener("value-changed", (event) => {
+      if (!card.isConnected) return;
+      rule.conditions = structuredClone(event.detail.value || []);
+      this._changed();
+    });
+    q("condition-host").append(selector);
   }
 
-  async _populateVoices(select, language, selected) {
-    select.replaceChildren();
-    try {
-      const voices = await this._voicesFor(language);
-      for (const item of voices) {
-        const option = document.createElement("option");
-        option.value = item.voice_id;
-        option.textContent = item.name || item.voice_id;
-        select.append(option);
+  async _populateVoices(card, rule) {
+    const provider = this._provider();
+    const engine = provider.engine_id || this._entityId;
+    const match = rule.match_language?.replaceAll("_", "-").toLowerCase();
+    const language =
+      rule.language ||
+      (match &&
+        provider.supported_languages?.find((item) => {
+          const code = item.replaceAll("_", "-").toLowerCase();
+          return code === match || code.split("-")[0] === match;
+        })) ||
+      provider.default_language;
+    const host = card.querySelector(".voice-host");
+    const warning = card.querySelector(".warn");
+    const token = (host.ticket = Symbol());
+    host.textContent = "Loading voices…";
+    warning.textContent = "";
+    let info;
+    if (language && provider.primary_available !== false && provider.available !== false) {
+      const key = JSON.stringify([engine, language]);
+      if (!this._voices.has(key)) {
+        const cache = this._voices;
+        cache.set(
+          key,
+          this._hass.callWS({ type: "adaptive_tts/engine", engine_id: engine, language }).catch(() => {
+            cache.delete(key);
+            return null;
+          }),
+        );
       }
-      if (selected && [...select.options].some((option) => option.value === selected)) select.value = selected;
-      select.disabled = voices.length === 0;
-      if (!voices.length) {
-        const option = document.createElement("option");
-        option.value = "";
-        option.textContent = "No voices reported for this language";
-        select.append(option);
-      }
-    } catch (err) {
-      select.disabled = true;
-      const option = document.createElement("option");
-      option.value = "";
-      option.textContent = "Could not load voices";
-      select.append(option);
+      info = await this._voices.get(key);
     }
+    if (!card.isConnected || host.ticket !== token) return;
+    const voices = info?.voices || [];
+    const enumerated = info?.voices_enumerated ?? Boolean(voices.length);
+    const control = document.createElement(enumerated ? "select" : "input");
+    control.className = "rule-voice";
+    if (enumerated) {
+      for (const item of voices) control.append(new Option(item.name || item.voice_id, item.voice_id));
+      if (rule.voice && !voices.some((item) => item.voice_id === rule.voice)) {
+        control.append(new Option(rule.voice + " — unavailable", rule.voice));
+        warning.textContent = "Saved voice unavailable. Choose a replacement or keep this ID.";
+      }
+      if (!voices.length && !rule.voice) control.append(new Option("No voices available", ""));
+      if (!rule.voice && this._newVoices.has(rule) && voices.length) rule.voice = voices[0].voice_id;
+      if (!rule.voice && voices.length && !this._newVoices.has(rule))
+        control.prepend(new Option("Choose a voice", ""));
+    } else {
+      control.type = "text";
+      control.placeholder = "Provider voice ID";
+      if (!info || info.metadata_errors?.voices)
+        warning.textContent = "Cannot check voices. You can keep or enter a voice ID.";
+    }
+    control.value = rule.voice || "";
+    this._newVoices.delete(rule);
+    control.oninput = () => {
+      rule.voice = control.value;
+      if (voices.some((item) => item.voice_id === rule.voice)) warning.textContent = "";
+      this._changed();
+    };
+    control.onchange = control.oninput;
+    host.replaceChildren(control);
   }
 
-  async _move(index, delta) {
+  _move(index, delta) {
     const target = index + delta;
     if (target < 0 || target >= this._rules.length) return;
     [this._rules[index], this._rules[target]] = [this._rules[target], this._rules[index]];
-    this._dirty = true;
-    await this._renderRules();
-    this._setStatus("Priority changed. Save to apply the new order.");
+    this._changed("Priority changed. Save to apply the new order.");
+    this._renderRules();
   }
 
-  async _delete(index) {
+  _delete(index) {
     this._rules.splice(index, 1);
-    this._dirty = true;
-    await this._renderRules();
-    this._setStatus("Rule removed. Save to apply this change.");
+    this._changed("Rule removed. Save to apply this change.");
+    this._renderRules();
   }
-
-  _validateBeforeSave() {
-    for (let index = 0; index < this._rules.length; index += 1) {
-      const rule = this._rules[index];
-      if (!rule.name?.trim()) throw new Error(`Rule ${index + 1} needs a name.`);
-      if (!rule.conditions?.length) throw new Error(`${rule.name}: add at least one condition.`);
-      if (!rule.language) throw new Error(`${rule.name}: select a language.`);
-      if (!rule.voice) throw new Error(`${rule.name}: select a voice.`);
-    }
-  }
-
   async _save() {
-    const entityId = this.shadowRoot.getElementById("routing-engine").value;
-    if (!entityId) return;
-    const button = this.shadowRoot.getElementById("save-rules");
+    const entityId = this._entityId;
+    if (this._saving || !entityId || this._el("routing-engine").value !== entityId) return;
+    const revision = this._revision;
+    const meta = this._engineMetadata;
+    const primary = this._el("primary").value;
+    const backup = this._el("backup").value || null;
+    const changing =
+      primary !== (meta.underlying_entity_id || "") || backup !== (meta.backup_entity_id || null);
     try {
-      this._validateBeforeSave();
-      button.disabled = true;
-      this._setStatus("Validating conditions and saving…");
+      const rules = structuredClone(this._rules);
+      for (const [index, rule] of rules.entries()) {
+        if (!rule?.name?.trim()) throw new Error("Rule " + (index + 1) + " needs a name.");
+        rule.name = rule.name.trim();
+        if (!rule.conditions?.length) throw new Error(rule.name + " needs at least one condition.");
+        if (!rule.voice?.trim()) throw new Error("Select or enter a voice for " + rule.name + ".");
+      }
+      if (changing && (!primary || primary === backup))
+        throw new Error("Select distinct primary and backup providers.");
+      if (
+        changing &&
+        primary !== meta.underlying_entity_id &&
+        !confirm(
+          "Change the primary provider and clear its voice overrides? Your routing rules will be kept.",
+        )
+      )
+        return;
+      this._saving = true;
+      for (const id of ["save-rules", "routing-engine", "primary", "backup", "refresh"])
+        this._el(id).disabled = true;
+      this._setStatus("Validating and saving…");
       const result = await this._hass.callWS({
         type: "adaptive_tts/routing_save",
         entity_id: entityId,
-        rules: this._rules.map((rule) => ({
-          id: rule.id,
-          name: rule.name.trim(),
-          enabled: rule.enabled !== false,
-          conditions: rule.conditions,
-          language: rule.language,
-          voice: rule.voice,
-        })),
+        rules,
+        base_rules: this._base,
+        ...(meta.config_entry_id ? { config_entry_id: meta.config_entry_id } : {}),
+        ...(meta.underlying_entity_id
+          ? {
+              providers: {
+                primary,
+                backup,
+                previous_primary: meta.underlying_entity_id,
+                previous_backup: meta.backup_entity_id || null,
+              },
+            }
+          : {}),
       });
-      this._rules = result.rules || [];
-      this._dirty = false;
-      this._setStatus("Routing rules saved. The Adaptive TTS entity is reloading with the new policy.", false, true);
+      if (this._entityId !== entityId) return;
+      this._base = structuredClone(result.rules);
+      if (changing) {
+        this._metadataTicket = Symbol();
+        this._engineMetadata = meta;
+        meta.underlying_entity_id = primary;
+        meta.backup_entity_id = backup;
+        this._voices.clear();
+      }
+      if (revision !== this._revision) {
+        this._setStatus("Saved. Newer edits are still unsaved.");
+      } else {
+        this._dirty = false;
+        this._rules = structuredClone(this._base);
+        this._renderRules();
+        this._setStatus("Routing rules saved.", false, true);
+      }
+      if (changing) void this._providerReloaded(entityId);
     } catch (err) {
       this._setStatus(this._errorText(err), true);
+    } finally {
+      this._saving = false;
+      for (const id of ["save-rules", "routing-engine", "primary", "backup", "refresh"])
+        this._el(id).disabled = false;
+    }
+  }
+
+  async _providerReloaded(entityId) {
+    const id = this._loadId;
+    this._el("tools").replaceChildren();
+    for (const delay of [200, 500, 1000, 2000, 4000]) {
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      if (id !== this._loadId || !this.isConnected || this._entityId !== entityId) return;
+      if (await this._refreshMetadata()) {
+        this._mountTools();
+        return;
+      }
+    }
+    this._setStatus("Settings saved. Reload settings when the provider is available.", true);
+  }
+  async _testRoutingConditions(index, row) {
+    const button = row.querySelector(".test-conditions");
+    const status = row.querySelector(".test-condition-result");
+    const rule = this._rules?.[index];
+    const revision = this._revision;
+    if (!rule) return;
+
+    button.disabled = true;
+    status.className = "status test-condition-result";
+    status.textContent = "Testing against current Home Assistant state…";
+    try {
+      const result = await this._hass.callWS({
+        type: "adaptive_tts/routing_test",
+        target_index: index,
+        language: rule.match_language || this._provider().default_language,
+        rules: this._rules.map((item) => ({
+          name: item.name,
+          match_language: item.match_language,
+          respect_voice: item.respect_voice,
+          enabled: item.enabled !== false,
+          conditions: item.conditions || [],
+        })),
+      });
+
+      if (revision !== this._revision || !row.isConnected) return;
+      if (!result.matches) {
+        status.textContent = "Does not match now.";
+      } else if (!result.enabled) {
+        status.textContent = "Matches now, but this rule is disabled.";
+      } else if (result.would_win) {
+        status.textContent = "Matches now — this rule would be selected.";
+        status.classList.add("success");
+      } else if (result.winner_name) {
+        status.textContent = `Matches now, but higher-priority rule “${result.winner_name}” would be selected first.`;
+      } else {
+        status.textContent = "Matches now.";
+      }
+    } catch (err) {
+      if (revision !== this._revision || !row.isConnected) return;
+      status.textContent = `Cannot test: ${this._errorText(err)}`;
+      status.classList.add("error");
     } finally {
       button.disabled = false;
     }

@@ -248,7 +248,7 @@ test("late language metadata cannot overwrite newer voices", async () => {
     "override-engine", "override-language", "override-voice", "set-override",
     "override-error", "override-success",
   ]);
-  panel.shadowRoot.getElementById("override-engine").value = "tts.adaptive";
+  panel._entityId = "tts.adaptive";
   const language = panel.shadowRoot.getElementById("override-language");
   const requests = new Map();
   panel._hass = {
@@ -409,7 +409,7 @@ test("unavailable Adaptive TTS still allows clearing an override", async () => {
     "override-language", "override-voice", "set-override", "clear-override",
     "override-error", "override-success", "result", "audio",
   ]);
-  panel.shadowRoot.getElementById("override-engine").value = "tts.adaptive";
+  panel._entityId = "tts.adaptive";
   panel._hass = {
     states: { "tts.adaptive": { state: "unavailable" } },
     async callWS() {
@@ -435,7 +435,7 @@ test("pending override mutation keeps both buttons disabled", async () => {
   panel._hass = {
     callService() { return service.promise; },
   };
-  panel.shadowRoot.getElementById("override-engine").value = "tts.adaptive";
+  panel._entityId = "tts.adaptive";
   panel.shadowRoot.getElementById("override-language").value = "en-US";
   panel.shadowRoot.getElementById("override-duration").value = "until_changed";
   panel._appendOption(panel.shadowRoot.getElementById("override-voice"), "voice-a", "Voice A");
@@ -471,7 +471,7 @@ test("stale Set override completion is suppressed after selection changes", asyn
       };
     },
   };
-  panel.shadowRoot.getElementById("override-engine").value = "tts.first";
+  panel._entityId = "tts.first";
   panel.shadowRoot.getElementById("override-language").value = "en-US";
   panel.shadowRoot.getElementById("override-duration").value = "next_request";
   panel._appendOption(panel.shadowRoot.getElementById("override-voice"), "voice-a", "Voice A");
@@ -479,7 +479,7 @@ test("stale Set override completion is suppressed after selection changes", asyn
   panel._overrideEngineInfoLanguage = "en-US";
 
   const action = panel._setOverride();
-  panel.shadowRoot.getElementById("override-engine").value = "tts.second";
+  panel._entityId = "tts.second";
   await panel._overrideEngineChanged();
   service.resolve();
   await action;
@@ -505,10 +505,10 @@ test("stale Clear override completion is suppressed after entity changes", async
       };
     },
   };
-  panel.shadowRoot.getElementById("override-engine").value = "tts.first";
+  panel._entityId = "tts.first";
 
   const action = panel._clearOverride();
-  panel.shadowRoot.getElementById("override-engine").value = "tts.second";
+  panel._entityId = "tts.second";
   await panel._overrideEngineChanged();
   service.resolve();
   await action;

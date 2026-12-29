@@ -32,7 +32,7 @@ def test_malformed_legacy_policy_marker_fails_cleanly(hass) -> None:
 
 
 @pytest.mark.asyncio
-async def test_streaming_capability_failure_clears_persistent_override(
+async def test_streaming_capability_failure_preserves_persistent_override(
     hass, tmp_path
 ) -> None:
     """A provider capability exception is a request failure with normal recovery."""
@@ -65,4 +65,4 @@ async def test_streaming_capability_failure_clears_persistent_override(
                 )
             )
 
-    assert entity.persistent_voice_override is None
+    assert entity.persistent_voice_override.voice == "cheerful-gb"

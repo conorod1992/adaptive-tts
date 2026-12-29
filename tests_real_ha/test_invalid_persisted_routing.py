@@ -18,7 +18,7 @@ from custom_components.adaptive_tts.const import (
     DATA_ENTITIES,
     DOMAIN,
 )
-from custom_components.adaptive_tts.routing_entity import RoutedAdaptiveTTSEntity
+from custom_components.adaptive_tts.tts import AdaptiveTTSEntity
 
 
 class MalformedRoutingProvider(TextToSpeechEntity):
@@ -90,7 +90,7 @@ async def test_invalid_persisted_routing_does_not_brick_loaded_integration(
 
         assert entry.state is ConfigEntryState.LOADED
         entity = hass.data[DOMAIN][DATA_ENTITIES][entry.entry_id]
-        assert isinstance(entity, RoutedAdaptiveTTSEntity)
+        assert isinstance(entity, AdaptiveTTSEntity)
         assert entity.entity_id is not None
 
         # Startup recovery must not silently rewrite the user's stored data.

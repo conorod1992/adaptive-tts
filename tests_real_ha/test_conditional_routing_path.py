@@ -18,7 +18,7 @@ from custom_components.adaptive_tts.const import (
     DATA_ENTITIES,
     DOMAIN,
 )
-from custom_components.adaptive_tts.routing_entity import RoutedAdaptiveTTSEntity
+from custom_components.adaptive_tts.tts import AdaptiveTTSEntity
 
 
 class RoutingTTSProvider(TextToSpeechEntity):
@@ -121,7 +121,7 @@ async def test_real_ha_manager_applies_first_matching_conditional_route(
 
         assert entry.state is ConfigEntryState.LOADED
         entity = hass.data[DOMAIN][DATA_ENTITIES][entry.entry_id]
-        assert isinstance(entity, RoutedAdaptiveTTSEntity)
+        assert isinstance(entity, AdaptiveTTSEntity)
         assert entity.entity_id is not None
 
         stream = ha_tts.async_create_stream(hass, entity.entity_id)

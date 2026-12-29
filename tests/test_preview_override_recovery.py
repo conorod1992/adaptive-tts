@@ -3,7 +3,6 @@
 from unittest.mock import patch
 
 import pytest
-from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.adaptive_tts.const import (
     CACHE_POLICY_OPTION,
@@ -40,7 +39,7 @@ async def test_successful_preview_preflight_keeps_next_request_override(hass) ->
 
 
 class _PreflightStream:
-    """Minimal result stream whose synthesis should never start."""
+    """Minimal preview stream."""
 
     url = "/api/tts_proxy/preflight.mp3"
     extension = "mp3"
@@ -55,20 +54,17 @@ class _PreflightStream:
         self.message_stream = message_stream
 
     async def async_stream_result(self):
-        raise AssertionError(
-            "preview synthesis should not start after failed preflight"
-        )
-        yield b""  # pragma: no cover
+        yield b"normal-us"
 
     def delete(self) -> None:
         self.deleted = True
 
 
 @pytest.mark.asyncio
-async def test_preview_preflight_clears_stale_persistent_override(
+async def test_preview_preflight_suspends_stale_persistent_override(
     hass, tmp_path
 ) -> None:
-    """TTS Test clears a persistent voice rejected during its own preflight."""
+    """A preview suspends a missing voice while retaining its saved settings."""
     hass.config.config_dir = str(tmp_path)
     source = OverrideTTS()
     entry = make_entry()
@@ -105,9 +101,8 @@ async def test_preview_preflight_clears_stale_persistent_override(
             return_value=entity,
         ),
         patch("custom_components.adaptive_tts.tts.get_tts_entity", return_value=source),
-        pytest.raises(HomeAssistantError, match="cheerful-gb"),
     ):
-        await create_preview(
+        result = await create_preview(
             hass,
             {
                 "engine_id": "tts.adaptive",
@@ -117,10 +112,11 @@ async def test_preview_preflight_clears_stale_persistent_override(
             },
         )
 
-    assert stream.deleted is True
-    assert entity.persistent_voice_override is None
+    assert result["options"]["voice"] == "normal-us"
+    assert stream.deleted is False
+    assert entity.persistent_voice_override.voice == "cheerful-gb"
 
     reloaded = AdaptiveTTSEntity(entry)
     reloaded.hass = hass
     await reloaded.async_load_voice_override(hass)
-    assert reloaded.persistent_voice_override is None
+    assert reloaded.persistent_voice_override.voice == "cheerful-gb"

@@ -23,7 +23,7 @@ from custom_components.adaptive_tts.const import (
     DURATION_UNTIL_CHANGED,
     SERVICE_SET_VOICE_OVERRIDE,
 )
-from custom_components.adaptive_tts.routing_entity import RoutedAdaptiveTTSEntity
+from custom_components.adaptive_tts.tts import AdaptiveTTSEntity
 
 
 class IsolatedProvider(TextToSpeechEntity):
@@ -92,8 +92,8 @@ async def test_two_loaded_entries_keep_provider_and_override_state_isolated(
         assert entry_b.state is ConfigEntryState.LOADED
         entity_a = hass.data[DOMAIN][DATA_ENTITIES][entry_a.entry_id]
         entity_b = hass.data[DOMAIN][DATA_ENTITIES][entry_b.entry_id]
-        assert isinstance(entity_a, RoutedAdaptiveTTSEntity)
-        assert isinstance(entity_b, RoutedAdaptiveTTSEntity)
+        assert isinstance(entity_a, AdaptiveTTSEntity)
+        assert isinstance(entity_b, AdaptiveTTSEntity)
         assert entity_a is not entity_b
         assert entity_a.entity_id is not None
         assert entity_b.entity_id is not None

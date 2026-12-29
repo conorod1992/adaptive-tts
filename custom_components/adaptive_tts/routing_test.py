@@ -7,13 +7,9 @@ from typing import Any
 import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.condition import (
-    ConditionChecker,
-    async_validate_condition_config,
-)
-from homeassistant.helpers.condition import (
-    async_from_config as async_condition_from_config,
-)
+from homeassistant.helpers.condition import ConditionChecker
+
+from .routing import compile_conditions, conditions_match, language_matches
 
 
 async def _test_condition_list(
@@ -23,15 +19,9 @@ async def _test_condition_list(
     if not isinstance(conditions, list) or not conditions:
         raise vol.Invalid("Add at least one condition before testing this rule")
 
-    checkers: list[ConditionChecker] = []
+    checkers = await compile_conditions(hass, conditions)
     try:
-        for condition_config in conditions:
-            if not isinstance(condition_config, dict):
-                raise vol.Invalid("Each routing condition must be an object")
-            validated = await async_validate_condition_config(hass, condition_config)
-            checker = await async_condition_from_config(hass, validated)
-            checkers.append(checker)
-        return all(bool(checker.async_check()) for checker in checkers), checkers
+        return conditions_match(checkers), checkers
     except Exception:
         for checker in checkers:
             checker.async_unload()
@@ -43,6 +33,8 @@ async def _test_condition_list(
     {
         vol.Required("type"): "adaptive_tts/routing_test",
         vol.Required("rules"): list,
+        vol.Optional("language"): str,
+        vol.Optional("explicit_voice", default=False): bool,
         vol.Required("target_index"): vol.All(int, vol.Range(min=0)),
     }
 )
@@ -70,11 +62,29 @@ async def websocket_routing_test(
         for index, raw_rule in enumerate(rules[: target_index + 1]):
             if not isinstance(raw_rule, dict):
                 raise vol.Invalid(f"Rule {index + 1} must be an object")
-            matched, checkers = await _test_condition_list(
-                hass, raw_rule.get("conditions")
-            )
+            if index != target_index and not raw_rule.get("enabled", True):
+                results.append(False)
+                continue
+            try:
+                matched, checkers = await _test_condition_list(
+                    hass, raw_rule.get("conditions")
+                )
+            except Exception:
+                if index == target_index:
+                    raise
+                # Runtime skips broken rules. A stale device in a higher
+                # priority rule must not prevent testing a healthy draft.
+                results.append(False)
+                continue
             all_checkers.extend(checkers)
-            results.append(matched)
+            if msg.get("language"):
+                matched = matched and language_matches(
+                    raw_rule.get("match_language"), msg["language"]
+                )
+            results.append(
+                matched
+                and not (raw_rule.get("respect_voice") and msg.get("explicit_voice"))
+            )
 
         winner_index = next(
             (

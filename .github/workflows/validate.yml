@@ -24,7 +24,11 @@ jobs:
           python-version: "3.14"
           cache: pip
       - run: python -m pip install -r requirements_test.txt
-      - run: python -m pytest tests
+      # The test plugin pins an older Core. Install the latest stable Core last.
+      - run: python -m pip install --upgrade -c requirements_test_constraints.txt homeassistant
+      - run: python scripts/install_real_ha_component_requirements.py
+      - run: python -c "from homeassistant.const import __version__; print(__version__)"
+      - run: python -m scripts.run_real_ha_tests tests
       - run: python -m ruff check .
       - run: python -m ruff format --check .
 
@@ -52,7 +56,9 @@ jobs:
           python-version: "3.14"
           cache: pip
       - run: python -m pip install -r requirements_real_ha.txt
+      - run: python -m pip install --upgrade -c requirements_test_constraints.txt homeassistant
       - run: python scripts/install_real_ha_component_requirements.py
+      - run: python -m playwright install --with-deps chromium --only-shell
       - name: Show Home Assistant version
         run: python -c "from homeassistant.const import __version__; print(__version__)"
       - run: python -m scripts.run_real_ha_tests tests_real_ha
@@ -79,9 +85,10 @@ jobs:
         run: python -m pip install --upgrade -r requirements_real_ha_upcoming.txt
       - name: Install upcoming Home Assistant Core dev
         run: |
-          python -m pip install --upgrade --force-reinstall \
+          python -m pip install --upgrade -c requirements_test_constraints.txt \
             "git+https://github.com/home-assistant/core.git@dev"
       - run: python scripts/install_real_ha_component_requirements.py
+      - run: python -m playwright install --with-deps chromium --only-shell
       - name: Show upcoming Home Assistant version
         run: |
           python - <<'PY'
@@ -93,8 +100,8 @@ jobs:
               + version("pytest-homeassistant-custom-component")
           )
           PY
-      - name: Run Real HA acceptance tests against upcoming HA
-        run: python -m scripts.run_real_ha_tests tests_real_ha
+      - name: Run unit and acceptance tests against upcoming HA
+        run: python -m scripts.run_real_ha_tests tests tests_real_ha
 
   hassfest:
     runs-on: ubuntu-latest

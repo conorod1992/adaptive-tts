@@ -12,11 +12,6 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.adaptive_tts.const import (
     CACHE_POLICY_OPTION,
-    CONF_QUIET_END,
-    CONF_QUIET_MODE,
-    CONF_QUIET_OPTION,
-    CONF_QUIET_START,
-    CONF_QUIET_VALUE,
     CONF_UNDERLYING_TTS_ENTITY,
     DOMAIN,
     DURATION_NEXT_REQUEST,
@@ -57,8 +52,6 @@ class SnapshotTTS(TextToSpeechEntity):
 def make_entry(
     *,
     provider: str = "tts.source",
-    quiet: bool = False,
-    quiet_voice: str = "voice-a",
 ) -> MockConfigEntry:
     """Create an Adaptive TTS entry for snapshot tests."""
     return MockConfigEntry(
@@ -66,11 +59,6 @@ def make_entry(
         title="Adaptive TTS",
         data={
             CONF_UNDERLYING_TTS_ENTITY: provider,
-            CONF_QUIET_MODE: quiet,
-            CONF_QUIET_START: "00:00:00",
-            CONF_QUIET_END: "00:00:00",
-            CONF_QUIET_OPTION: "voice",
-            CONF_QUIET_VALUE: quiet_voice,
         },
     )
 
@@ -126,13 +114,13 @@ async def test_persistent_snapshot_survives_override_change_and_cache_matches_au
             "en-US", "voice-a", DURATION_UNTIL_CHANGED
         )
         first = ha_tts.async_create_stream(hass, "tts.adaptive", options={})
+        first.async_set_message("Same text")
 
         await entity.async_set_voice_override(
             "en-US", "voice-b", DURATION_UNTIL_CHANGED
         )
         second = ha_tts.async_create_stream(hass, "tts.adaptive", options={})
 
-        first.async_set_message("Same text")
         first_audio = b"".join([chunk async for chunk in first.async_stream_result()])
         second.async_set_message("Same text")
         second_audio = b"".join([chunk async for chunk in second.async_stream_result()])
@@ -229,7 +217,7 @@ async def test_failed_old_snapshot_does_not_clear_replacement_of_same_voice(
         )
         replacement = entity.persistent_voice_override
         assert replacement is not None
-        assert replacement.token != old_token
+        assert replacement.token == old_token
 
         source.fail_generation = True
         with pytest.raises(HomeAssistantError, match="provider rejected request"):
@@ -238,31 +226,6 @@ async def test_failed_old_snapshot_does_not_clear_replacement_of_same_voice(
             )
 
     assert entity.persistent_voice_override == replacement
-
-
-def test_quiet_policy_snapshot_survives_config_change(hass) -> None:
-    """An already prepared request keeps the quiet voice in its cache snapshot."""
-    source = SnapshotTTS()
-    entry = make_entry(quiet=True, quiet_voice="voice-a")
-    entry.add_to_hass(hass)
-    entity = AdaptiveTTSEntity(entry)
-    attach(entity, hass, source)
-
-    with patch(
-        "custom_components.adaptive_tts.tts.get_tts_entity", return_value=source
-    ):
-        old_policy = entity.default_options[CACHE_POLICY_OPTION]
-        hass.config_entries.async_update_entry(
-            entry, options={CONF_QUIET_VALUE: "voice-b"}
-        )
-        new_policy = entity.default_options[CACHE_POLICY_OPTION]
-
-        old_request = entity.resolve_request("en-US", {CACHE_POLICY_OPTION: old_policy})
-        new_request = entity.resolve_request("en-US", {CACHE_POLICY_OPTION: new_policy})
-
-    assert old_request.options["voice"] == "voice-a"
-    assert new_request.options["voice"] == "voice-b"
-    assert old_policy != new_policy
 
 
 @pytest.mark.asyncio

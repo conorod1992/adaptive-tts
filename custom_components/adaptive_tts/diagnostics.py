@@ -8,6 +8,8 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
 from .const import (
+    CONF_BACKUP,
+    CONF_ROUTING_RULES,
     CONF_UNDERLYING_TTS_ENTITY,
     DATA_ENTITIES,
     DOMAIN,
@@ -55,7 +57,25 @@ async def async_get_config_entry_diagnostics(
                 supported_languages = value
             else:
                 supported_options = value
+    rules = config.get(CONF_ROUTING_RULES, [])
+    status = adaptive_entity.status.current if adaptive_entity else {}
     return {
+        "backup_tts_entity_id": config.get(CONF_BACKUP),
+        "routing": {
+            "rule_count": len(rules) if isinstance(rules, list) else None,
+            "enabled_count": sum(
+                isinstance(rule, dict) and rule.get("enabled", True) is True
+                for rule in rules
+            )
+            if isinstance(rules, list)
+            else None,
+            "invalid_count": len(status.get("rule_errors", {})),
+            "reason": status.get("reason"),
+            "voice": status.get("voice"),
+            "provider": status.get("provider"),
+            "language": status.get("language"),
+            "last_provider": (status.get("last") or {}).get("provider"),
+        },
         "adaptive_tts_version": VERSION,
         "underlying_tts_entity_id": entity_id,
         "underlying_exists": underlying is not None,
@@ -66,6 +86,10 @@ async def async_get_config_entry_diagnostics(
         "voice_override": {
             "persistent_language": persistent.language if persistent else None,
             "persistent_voice": persistent.voice if persistent else None,
+            "persistent_until": persistent.until.isoformat()
+            if persistent and persistent.until
+            else None,
+            "suspended": bool(status.get("suspended")),
             "next_request_pending": pending is not None,
             "next_request_language": pending.language if pending else None,
             "next_request_voice": pending.voice if pending else None,

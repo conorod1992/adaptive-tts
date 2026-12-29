@@ -8,11 +8,6 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.adaptive_tts import async_setup_entry
 from custom_components.adaptive_tts.const import (
-    CONF_QUIET_END,
-    CONF_QUIET_MODE,
-    CONF_QUIET_OPTION,
-    CONF_QUIET_START,
-    CONF_QUIET_VALUE,
     CONF_UNDERLYING_TTS_ENTITY,
     DATA_ENTITIES,
     DOMAIN,
@@ -25,11 +20,6 @@ def _entry(provider: str) -> MockConfigEntry:
         domain=DOMAIN,
         data={
             CONF_UNDERLYING_TTS_ENTITY: provider,
-            CONF_QUIET_MODE: False,
-            CONF_QUIET_START: "23:00:00",
-            CONF_QUIET_END: "07:00:00",
-            CONF_QUIET_OPTION: "voice",
-            CONF_QUIET_VALUE: "",
         },
     )
 
