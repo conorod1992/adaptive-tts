@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from collections.abc import AsyncGenerator, Callable, Iterator
 
 from aiohttp import ClientConnectionError
@@ -15,7 +14,7 @@ from homeassistant.components.tts import (
 )
 from homeassistant.exceptions import HomeAssistantError
 
-from .policy import ResolvedRequest
+from .policy import LONG_MESSAGE_CHARS, LONG_TIMEOUT, ResolvedRequest
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -92,8 +91,26 @@ class ReplayText:
         self._attempt += 1
         self._cursor = 0
         self._timer = timer
-        self.streaming = self.sentence_ready = False
+        self.detector = None
+        self.chunk_stream = self.input_ready = False
         self._ready.set()  # Retire a failed provider's waiting reader.
+
+    def streaming_input(self, provider: TextToSpeechEntity) -> None:
+        """Mirror known buffering contracts without changing the text stream."""
+        module = type(provider).__module__
+        self.chunk_stream = module == "homeassistant.components.wyoming.tts"
+        if module in {
+            "homeassistant.components.cloud.tts",
+            "homeassistant.components.elevenlabs.tts",
+            "homeassistant.components.openai_conversation.tts",
+        }:
+            # Use the integration's own sentence-stream version, without
+            # imposing another dependency on unrelated providers.
+            try:
+                from sentence_stream import SentenceBoundaryDetector
+            except ImportError:
+                return
+            self.detector = SentenceBoundaryDetector()
 
     def finish_attempt(self) -> None:
         self._timer = None
@@ -141,10 +158,14 @@ class ReplayText:
                 if not self.can_retry and self._cursor == len(self._parts):
                     self._parts.clear()
                     self._cursor = 0
-                if self.streaming and not self.sentence_ready:
-                    self.sentence_ready = bool(
-                        re.search(r"[.!?。\uff01\uff1f](?:\s|$)|\n", part)
-                    )
+                if not self.input_ready and self._timer is not None and self.can_retry:
+                    if self.detector is not None:
+                        self.input_ready = any(
+                            sentence.strip()
+                            for sentence in self.detector.add_chunk(part)
+                        )
+                    elif self.chunk_stream:
+                        self.input_ready = bool(part.strip())
                 yield part
                 continue
             if self._done:
@@ -162,7 +183,7 @@ class ReplayText:
             # Keep the *remaining* budget across fragments, never reset it.
             timer = self._timer
             if (
-                not self.sentence_ready
+                not self.input_ready
                 and timer
                 and not timer.expired()
                 and (deadline := timer.when()) is not None
@@ -221,19 +242,15 @@ async def _checked_audio(
 
 
 async def _generate(
-    provider: TextToSpeechEntity, request: ResolvedRequest, text: ReplayText
+    provider: TextToSpeechEntity,
+    request: ResolvedRequest,
+    text: ReplayText,
+    streaming: bool,
 ) -> TTSAudioResponse:
     """Adapt both provider contracts, including streaming-only providers."""
     provider_id = request.underlying_entity_id
-    try:
-        streaming = provider.async_supports_streaming_input()
-    except Exception as err:
-        raise HomeAssistantError(
-            f"Could not read TTS streaming capability from {provider_id}: {err}"
-        ) from err
-
     if streaming:
-        text.streaming = True
+        text.streaming_input(provider)
         response = await provider.async_stream_tts_audio(
             TTSAudioRequest(request.language, dict(request.options), text.read())
         )
@@ -323,13 +340,28 @@ async def synthesize(
                     )
                 # A cooling provider or rule remains a last resort for an
                 # explicit failure, never a reason to cancel working speech.
-                viable_retry = any(not c.deferred for c in choices[index:])
-                async with asyncio.timeout(
-                    first_audio_seconds if viable_retry else None
-                ) as timer:
+                alternatives = [c for c in choices[index:] if not c.deferred]
+                budget = first_audio_seconds if alternatives else None
+                try:
+                    streaming = provider.async_supports_streaming_input()
+                except Exception as err:
+                    raise HomeAssistantError(
+                        f"Could not read TTS streaming capability from {provider_id}"
+                        f": {err}"
+                    ) from err
+                if (
+                    budget
+                    and not streaming
+                    and request.rule
+                    and all(c.underlying_entity_id == provider_id for c in alternatives)
+                ):
+                    # A batch engine returns nothing until the whole message
+                    # is ready. Allow extra time before abandoning a rule voice.
+                    budget *= 4
+                async with asyncio.timeout(budget) as timer:
                     text.begin(timer)
                     try:
-                        response = await _generate(provider, request, text)
+                        response = await _generate(provider, request, text, streaming)
                         first = await anext(response.data_gen)
                         text.check_input()
                     finally:
@@ -342,6 +374,11 @@ async def synthesize(
                         f"Interrupted TTS input: {text.error}"
                     ) from text.error
                 reason = _failure_reason(err)
+                if (
+                    reason == "First audio timed out"
+                    and text._size >= LONG_MESSAGE_CHARS
+                ):
+                    reason = LONG_TIMEOUT
                 on_failure(request, reason)
                 failure = (
                     err

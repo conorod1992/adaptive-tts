@@ -12,6 +12,10 @@ from weakref import ref
 from .const import SCOPE_NEXT_REQUEST
 from .routing import RoutingVoice
 
+LONG_MESSAGE_CHARS = 500
+LONG_TIMEOUT = "First audio timed out on a long message"
+
+
 if TYPE_CHECKING:
     from .tts import AdaptiveTTSEntity
 

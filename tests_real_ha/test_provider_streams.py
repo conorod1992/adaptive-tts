@@ -7,6 +7,8 @@ provider's own background task is waiting for the end of the second sentence.
 import asyncio
 import base64
 import inspect
+import io
+import wave
 from contextlib import asynccontextmanager
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -84,12 +86,17 @@ def cloud_provider(reply):
     cloud.voice = Voice(cloud)
 
     async def fail(**kwargs):
+        if reply is None:
+            buffer = io.BytesIO()
+            with wave.open(buffer, "wb") as writer:
+                writer.setparams((1, 2, 16000, 0, "NONE", ""))
+                writer.writeframes(bytes(3200))
+            return buffer.getvalue()
         await reply.fail()
         raise VoiceReturnError("Simulated outage")
 
     async def fail_chunks(**kwargs):
-        await fail(**kwargs)
-        yield b""  # Make the transport an async generator.
+        yield await fail(**kwargs)
 
     # Earlier Cloud libraries request a complete WAV for each sentence.
     if hasattr(cloud.voice, "_async_tts_chunks"):
@@ -383,3 +390,47 @@ async def test_openai_complete_reply_on_transport_failure(hass, wrapper):
     assert reply.failed
     assert entity.status.last_error["reason"] == "Provider connection failed"
     assert entity.status.last["provider"] == BACKUP
+
+
+@pytest.mark.parametrize("provider", ["cloud", "elevenlabs", "openai"])
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        ["Let me check."],
+        ["Let me check", ".", " "],
+        ["Ask Dr."],
+        ["The temperature is 21."],
+        ["He said “Hello.”"],
+    ],
+)
+async def test_healthy_provider_waits_for_assist(
+    hass, wrapper, monkeypatch, provider, prefix
+):
+    """A tool call can pause longer than the limit at a potential boundary."""
+    entry, sources = wrapper
+    primary = {
+        "cloud": lambda: cloud_provider(None),
+        "elevenlabs": lambda: elevenlabs_provider(Reply(stall=False)),
+        "openai": openai_provider,
+    }[provider]()
+    primary.hass = hass
+    sources[PRIMARY] = primary
+    hass.config_entries.async_update_entry(entry, options={CONF_BACKUP: BACKUP})
+    await hass.async_block_till_done()
+    entity = hass.data[DOMAIN][DATA_ENTITIES][entry.entry_id]
+    monkeypatch.setattr(type(entity), "first_audio_timeout", 0.1)
+
+    async def delayed():
+        for fragment in prefix:
+            yield fragment
+        await asyncio.sleep(0.2)
+        yield " The answer is ready."
+
+    async with asyncio.timeout(5):
+        response = await entity.async_stream_tts_audio(
+            TTSAudioRequest("en-US", {}, delayed())
+        )
+        assert b"".join([part async for part in response.data_gen])
+    assert not sources[BACKUP].calls
+    assert entity.status.last["provider"] == PRIMARY
+    assert entity.status.last_error is None
