@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import AsyncGenerator, Callable, Iterator
 
 from aiohttp import ClientConnectionError
@@ -25,17 +26,45 @@ class EmptyAudio(HomeAssistantError):
 
 def _failure_reason(error: BaseException) -> str:
     """Classify wrapped transport errors without exposing exception content."""
-    # A provider and our streaming wrapper can each chain a HomeAssistantError.
-    for _ in range(4):
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
         if isinstance(error, EmptyAudio):
             return "No audio returned"
-        if isinstance(error, TimeoutError):
+        # Avoid importing optional provider SDKs just to inspect their errors.
+        names = {cls.__name__ for cls in type(error).__mro__}
+        if isinstance(error, TimeoutError) or names & {
+            "APITimeoutError",
+            "TimeoutException",
+        }:
             return "First audio timed out"
-        if isinstance(error, (ConnectionError, ClientConnectionError)):
+        if isinstance(error, (ConnectionError, ClientConnectionError)) or names & {
+            "APIConnectionError",
+            "TransportError",
+            "VoiceReturnError",
+        }:
             return "Provider connection failed"
-        if error.__cause__ is None:
-            break
-        error = error.__cause__
+        status = getattr(error, "status_code", None) or getattr(error, "status", None)
+        body = getattr(error, "body", None)
+        detail = body.get("detail", body) if isinstance(body, dict) else {}
+        code = (
+            detail.get("status") or detail.get("code")
+            if isinstance(detail, dict)
+            else None
+        )
+        if status == 402 or code in (
+            "quota_exceeded",
+            "insufficient_quota",
+            "billing_hard_limit_reached",
+        ):
+            return "Provider quota exhausted"
+        if status in (401, 403):
+            return "Provider access denied"
+        if status == 429:
+            return "Provider rate limit reached"
+        if isinstance(status, int) and status >= 500:
+            return "Provider service error"
+        error = error.__cause__ or error.__context__
     return "Speech generation failed"
 
 
@@ -63,6 +92,7 @@ class ReplayText:
         self._attempt += 1
         self._cursor = 0
         self._timer = timer
+        self.streaming = self.sentence_ready = False
         self._ready.set()  # Retire a failed provider's waiting reader.
 
     def finish_attempt(self) -> None:
@@ -87,6 +117,8 @@ class ReplayText:
                 self._size += len(part)
                 if self.can_retry and (self._size > 65536 or len(self._parts) >= 4096):
                     self.commit()
+                    if self._timer and not self._timer.expired():
+                        self._timer.reschedule(None)
                 self._pulling = False
                 self._parts.append(part)
                 self._ready.set()
@@ -109,6 +141,10 @@ class ReplayText:
                 if not self.can_retry and self._cursor == len(self._parts):
                     self._parts.clear()
                     self._cursor = 0
+                if self.streaming and not self.sentence_ready:
+                    self.sentence_ready = bool(
+                        re.search(r"[.!?。\uff01\uff1f](?:\s|$)|\n", part)
+                    )
                 yield part
                 continue
             if self._done:
@@ -122,16 +158,21 @@ class ReplayText:
                     self._pump(), name="adaptive_tts_text_reader"
                 )
 
-            # Don't charge Assist's text generation time to the provider.
+            # Pause while waiting for complete input or the first sentence.
             # Keep the *remaining* budget across fragments, never reset it.
             timer = self._timer
-            if timer and not timer.expired() and (deadline := timer.when()) is not None:
+            if (
+                not self.sentence_ready
+                and timer
+                and not timer.expired()
+                and (deadline := timer.when()) is not None
+            ):
                 remaining = deadline - asyncio.get_running_loop().time()
                 timer.reschedule(None)
                 try:
                     await self._ready.wait()
                 finally:
-                    if timer is self._timer and not timer.expired():
+                    if self.can_retry and timer is self._timer and not timer.expired():
                         timer.reschedule(asyncio.get_running_loop().time() + remaining)
             else:
                 await self._ready.wait()
@@ -192,6 +233,7 @@ async def _generate(
         ) from err
 
     if streaming:
+        text.streaming = True
         response = await provider.async_stream_tts_audio(
             TTSAudioRequest(request.language, dict(request.options), text.read())
         )
@@ -265,7 +307,8 @@ async def synthesize(
     failure: HomeAssistantError | None = None
     committed = False
     try:
-        for request in attempts:
+        choices = list(attempts)
+        for index, request in enumerate(choices, 1):
             provider_id = request.underlying_entity_id
             try:
                 provider = provider_for(provider_id)
@@ -273,7 +316,9 @@ async def synthesize(
                     raise HomeAssistantError(
                         f"Underlying TTS entity {provider_id} is unavailable"
                     )
-                async with asyncio.timeout(first_audio_seconds) as timer:
+                async with asyncio.timeout(
+                    first_audio_seconds if index < len(choices) else None
+                ) as timer:
                     text.begin(timer)
                     try:
                         response = await _generate(provider, request, text)

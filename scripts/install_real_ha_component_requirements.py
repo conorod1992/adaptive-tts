@@ -16,7 +16,7 @@ import homeassistant
 
 ROOT_DOMAINS = ("assist_pipeline", "frontend", "http", "panel_custom", "tts")
 # Cloud imports the Alexa camera helpers during module initialization.
-PROVIDER_DOMAINS = ("camera", "cloud", "elevenlabs", "wyoming")
+PROVIDER_DOMAINS = ("camera", "cloud", "elevenlabs", "openai_conversation", "wyoming")
 
 
 def _component_root() -> Path:

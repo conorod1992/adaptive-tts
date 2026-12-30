@@ -10,7 +10,7 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from .const import DATA_ENTITIES, DOMAIN, SCOPE_PERSISTENT
-from .providers import backup_request, usable
+from .providers import InvalidVoice, backup_request, usable
 from .routing import _adaptive_entity, language_matches, stored_rules
 from .status import describe_request
 
@@ -48,6 +48,25 @@ def websocket_subscribe(hass: HomeAssistant, connection, msg):
     send()
 
 
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "adaptive_tts/retry_primary",
+        vol.Required("entity_id"): cv.entity_id,
+    }
+)
+@callback
+def websocket_retry(hass: HomeAssistant, connection, msg):
+    """Allow the next synthesis to probe the provider without speaking now."""
+    try:
+        entity = _adaptive_entity(hass, msg["entity_id"])
+    except HomeAssistantError as err:
+        connection.send_error(msg["id"], websocket_api.ERR_NOT_FOUND, str(err))
+        return
+    entity.status.retry()
+    connection.send_result(msg["id"])
+
+
 def simulate(
     entity,
     language,
@@ -80,12 +99,22 @@ def simulate(
             backup = describe_request(
                 backup_request(
                     entity.backup, policy.backup, language, policy.backup_voices
-                )
+                ),
+                entity,
             )
+        except Exception:
+            pass
+    warning = None
+    if requested_voice:
+        try:
+            entity.validate_voice_override(language, requested_voice)
+        except InvalidVoice:
+            warning = "Requested voice unavailable for this language."
         except HomeAssistantError:
             pass
     return {
-        "selection": describe_request(selected),
+        "warning": warning,
+        "selection": describe_request(selected, entity),
         "backup": backup,
         "rules": _explain_rules(entity, policy, language, requested_voice, selected),
     }
@@ -120,6 +149,8 @@ def _explain_rules(entity, policy, language, requested_voice, selected):
             reason = "An explicit voice was requested"
         elif selected.rule == route:
             reason = "Selected"
+        elif entity.status.cooling(f"rule:{route.rule_id}"):
+            reason = "Temporarily skipped after repeated voice failures"
         elif selected.rule and position > selected.rule.position:
             reason = "A higher priority rule matched"
         else:

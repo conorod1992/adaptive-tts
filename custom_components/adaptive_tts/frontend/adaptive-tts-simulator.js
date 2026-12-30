@@ -92,7 +92,7 @@ export class VoiceSimulator {
     const button = this.el("simulate");
     const describe = (item) =>
       [
-        item.voice || "Provider default",
+        item.voice_name || item.voice || "Provider default",
         item.language && this.label(item.language),
         item.provider,
         item.reason,
@@ -129,6 +129,7 @@ export class VoiceSimulator {
       });
       if (this.ticket !== ticket) return;
       output.textContent = [
+        ...(result.warning ? [result.warning] : []),
         describe(result.selection),
         ...(result.backup ? ["If needed · " + describe(result.backup)] : []),
         ...result.rules.map((rule) => rule.name + " — " + rule.reason),

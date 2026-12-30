@@ -51,6 +51,7 @@ async def test_routing_test_websocket_uses_live_state_without_persisting(
         title="Routing Test Adaptive TTS",
         data={CONF_UNDERLYING_TTS_ENTITY: provider_entity_id},
         version=2,
+        minor_version=2,
     )
     entry.add_to_hass(hass)
 

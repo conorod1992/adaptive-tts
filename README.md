@@ -28,12 +28,15 @@ overrides. Review these settings before your next announcement.
 - **Quiet hours.** A failed manual voice now retries with the normal voice
   and can use the backup. If silence is preferable to a normal-volume reply,
   open **Configure → Speech providers**, set **If a manual override fails**
-  to **Require the selected voice** and click **Save routing rules**.
-- **Dashboard automations.** The Voice dropdown now shows provider names
-  such as `en-US · Rachel`. If an automation uses an old dropdown label,
-  enable **Use voice IDs instead of names for existing automations** under
-  **Speech providers** or update its `select.select_option` value. Actions
-  using `adaptive_tts.set_voice_override` still take raw voice IDs.
+  to **Require the selected voice** and click **Save changes**.
+- **Dashboard automations.** Existing 2.4 entries keep labels such as
+  `en-US · whisper` so automations still work. New entries use names such
+  as `en-US · Rachel`. To switch an existing dropdown to names, turn off
+  **Use voice IDs instead of names for existing automations** under
+  **Speech providers** and update any matching `select.select_option` actions.
+  The active voice sensor now shows the name when available. For automations
+  comparing IDs, use `state_attr('sensor.bedroom_active_voice', 'voice')`.
+  The `adaptive_tts.set_voice_override` action still takes raw voice IDs.
 - **Devices and areas.** Each entry groups its speech entity, active voice
   sensor and voice dropdown on one device. The device starts in the speech
   entity's existing area. Check the area on the device if you use area targets.
@@ -77,8 +80,7 @@ to that entity's panel. The picker at the top controls the rules, overrides and
 preview together. **Menu** opens the Home Assistant sidebar. **Back** returns
 to the integration. Use **Reload settings** to fetch changes made elsewhere.
 
-Expand **Speech providers** to change the primary or backup and use **Save
-routing rules** to apply the settings together. Changing the primary clears
+Expand **Speech providers** to change the primary or backup and use **Save changes** to apply the settings together. Changing the primary clears
 its provider-specific overrides and keeps the rules. Check that the voice IDs,
 speed and style are supported by the new provider. When a registered provider
 is renamed, Adaptive TTS follows its registry identity. If you recreate a
@@ -97,7 +99,7 @@ disabled. Playing cached audio does not run synthesis again.
 Expand **Which voice would I hear?** to check a particular request.
 
 1. Select the incoming language, for example `de-DE`. To model an automation
-   that specifies a voice, enter the provider ID under **Requested voice ID**.
+   that specifies a voice, enter the voice ID under **Requested voice ID**.
 2. Keep **Use current overrides**, choose **Ignore overrides** to check the
    rules alone, or choose **Try a different override** and supply a voice
    and language.
@@ -152,7 +154,7 @@ are disabled, the panel warns that every eligible request matches. Turn off
 
 **Test conditions** checks the unsaved conditions and priority against current
 Home Assistant state. It does not synthesize speech, check provider acceptance
-or consume an override. **Save routing rules** validates changes and replaces
+or consume an override. **Save changes** validates changes and replaces
 the live rules without reloading the speech entity for rule-only edits.
 
 With just the time condition, this rule first and no override or requested
@@ -194,7 +196,7 @@ To copy all rules to a different room, follow these steps.
 3. Check voice IDs, languages and room-specific conditions. A copied bedroom
    motion condition still watches the bedroom until you change its target.
 4. Collapse rules and use the arrows to put specific rules above broad ones.
-   Choose **Save routing rules**. Later edits to Bedroom leave Kitchen alone.
+   Choose **Save changes**. Later edits to Bedroom leave Kitchen alone.
 
 ### Protect your edits
 
@@ -311,9 +313,12 @@ Each Adaptive TTS device groups the speech entity with two dashboard
 entities. The exact entity IDs depend on its name and your entity registry.
 
 - **Active voice** (for example `sensor.bedroom_active_voice`) shows the
-  predicted voice for a default request. Attributes include `provider`,
+  predicted voice for a default request. The panel and simulator also use
+  friendly names when available. The simulator warns if the primary lists
+  voices and the requested ID is missing. Attributes include `provider`,
   `language`, `reason`, `rule`, `rule_id`, `rule_position`, `rule_errors`,
-  `next_request`, `persistent`, `suspended`, `last` and `last_error`. Home
+  `voice`, `voice_name`, `next_request`, `persistent`, `suspended`, `blocked`,
+  `backup_since`, `primary_error`, `retry_at`, `last` and `last_error`. Home
   Assistant condition listeners update the sensor, with a 30-second
   fallback for conditions that require polling.
   Speech always evaluates the conditions at request time.
@@ -326,10 +331,11 @@ entities. The exact entity IDs depend on its name and your entity registry.
 ### Shorten the voice list
 
 Open **Configure → Speech providers → Dashboard voice dropdown**. Check
-the languages you use, for example `en-GB` and `de-DE`, then click **Save
-routing rules**. Leave all languages unchecked to show the full list.
+the languages you use, for example `en-GB` and `de-DE`, then click **Save changes**.
+Leave all languages unchecked to show the full list.
 This filter leaves Assist, speech actions and routing rules unchanged.
-An active persistent voice outside the filter stays visible until cleared.
+If no chosen language matches a new provider, the dropdown shows all its
+languages and keeps your filter for later. An active persistent voice outside the filter stays visible until cleared.
 
 ### Put the controls on a dashboard
 
@@ -414,11 +420,12 @@ provider, including retries and previews.
    `en-GB` and a German one for `de-DE`. For providers without a voice list,
    enter an ID. Choose **Provider default** or clear the ID to remove a choice.
    Switching backups resets the old provider's voice choices when you save.
-4. Set **First audio timeout (seconds)** and click **Save routing rules**.
-   The default is 15 seconds per attempt. Choose a whole number from 1 to
-   120. A short timeout can help when a provider hangs, but may cut off a
-   slow provider before it starts speaking. Waiting for Assist to supply text
-   does not use this budget. Each retry has its own budget.
+4. Set **First audio timeout (seconds)** and click **Save changes**.
+   Choose 1 to 120 seconds. The default is 15. This limit only applies if
+   another distinct voice or compatible provider can take over. Adaptive TTS
+   imposes no deadline on the only or final attempt. Provider and Home
+   Assistant timeouts still apply. The timer pauses while a non-streaming provider waits for text. For streaming input, once a sentence
+   ends, the timer continues while Assist writes the rest.
 5. Use [Speech preview](#speech-preview-and-caching) to try Piper directly.
    This checks the voice and language. To test automatic recovery in a test
    setup, make the primary unavailable, preview a new sentence through
@@ -457,15 +464,33 @@ provider, including retries and previews.
   stop if input fails or the replay buffer exceeds 65,536 characters or
   4,096 fragments.
 
+### When the backup takes over
+
+After two failed primary syntheses within five minutes, Adaptive TTS tries
+a compatible backup first for three minutes. Further failed probes increase
+the wait to 6, 12 and then 15 minutes. A successful primary synthesis clears
+the delay. The same schedule applies separately to a rejected rule voice
+when the ordinary voice works. Required manual voices still take priority.
+If the preferred fallback fails, the original choice remains a last resort.
+
+The panel shows when the backup took over and when another attempt is due.
+For example, after replenishing credit, click **Retry primary now** and
+preview a new sentence. This clears the delays for that wrapper without
+speaking by itself. Automatic retries also wait for new synthesis. Cached
+playback does not contact the provider. The sensor reports `backup_since`
+and a `retry_at` map with timestamps for the primary or affected rules.
+
 ### Troubleshooting
 
 Check **Last error** in the panel immediately after a failure. **Settings →
 System → Repairs** reports a missing provider after three continuous minutes,
 which allows for startup and short outages. An empty reply, connection
-failure or first audio timeout does not flag a rule as broken. Two synthesis
-errors for a rule or persistent override within five minutes raise a warning.
-A successful attempt with that voice or five minutes without another error
-clears the warning.
+failure or first audio timeout does not flag a rule as broken. Repeated primary failures raise a provider
+warning even without a backup or rules. Check credentials, remaining credit
+and network access. Repeated voice rejections followed by a successful
+ordinary voice on the same provider raise a separate warning. Successful
+voice retries clear it. A missing required override blocks speech until
+you restore the voice, change or clear the override, or allow fallback.
 
 Invalid rules and missing persistent voices are reported separately. Use the
 rule number and name in **Configure** to find the affected rule, even when
@@ -491,7 +516,9 @@ cached speech for matching requests. When Home Assistant's file cache is
 enabled, successful primary speech can survive restarts, including with a
 matching rule, a persistent override or a configured backup. One-shot and
 fallback audio stay specific to their request. A failed phrase leaves
-unrelated cached phrases intact.
+unrelated cached phrases intact. Renaming or moving a rule, changing a backup
+voice or matching a lower rule keeps the same primary cache entry when the
+effective provider, language and speech options stay the same.
 
 Adaptive TTS reports the provider's streaming capability to Assist. Providers
 that need complete text can use Home Assistant's ordinary audio cache, including
@@ -534,7 +561,9 @@ conditions and authenticated WebSocket API. The speech tests use deterministic
 providers, including an Assist turn that sets its own voice and a multi-player
 announcement. Tests also exercise Home Assistant's Cloud, Wyoming and
 ElevenLabs implementations with simulated transport failures and timeouts
-while more reply text is arriving. The cache tests reload the integration and rebuild
+while more reply text is arriving. OpenAI tests cover SDK connection errors,
+timeouts and slow successful audio. ElevenLabs tests include exhausted credit,
+access errors and rate limits. The cache tests reload the integration and rebuild
 Home Assistant's cache indexes from disk. For hardware verification,
 try a normal and overridden sentence
 on your providers, play an announcement to two speakers and confirm a local

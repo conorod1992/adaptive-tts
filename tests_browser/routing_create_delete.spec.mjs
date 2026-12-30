@@ -112,7 +112,7 @@ test("routing panel creates, updates conditions, deletes, and saves only visible
 
   await page.locator("#save-rules").click();
   await expect(page.locator("#routing-status")).toHaveText(
-    "Routing rules saved."
+    "Changes saved."
   );
 
   const calls = await page.evaluate(() => window.__adaptiveTtsCalls);

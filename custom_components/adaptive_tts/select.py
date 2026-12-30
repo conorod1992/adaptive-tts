@@ -54,6 +54,9 @@ class VoiceSelect(SelectEntity):
         )
         try:
             languages = self._entity.supported_languages
+            # Keep the preference for a later switch back or provider recovery.
+            if not extra_language and selected.isdisjoint(languages):
+                selected.clear()
         except Exception:
             return {}
         voices = {}

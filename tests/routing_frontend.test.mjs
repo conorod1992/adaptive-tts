@@ -24,7 +24,7 @@ test("routing UI exposes ordering, language, voice and save controls", () => {
   assert.match(source, /move-down/);
   assert.match(source, /rule-language/);
   assert.match(source, /rule-voice/);
-  assert.match(source, /Save routing rules/);
+  assert.match(source, /Save changes/);
 });
 
 test("routing UI exposes live Test conditions feedback", () => {

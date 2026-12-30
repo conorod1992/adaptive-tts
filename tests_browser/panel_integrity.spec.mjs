@@ -103,12 +103,14 @@ async function open(page, options = {}) {
           current.settings = structuredClone(request.settings);
           return { saved: true, rules: structuredClone(request.rules), settings: current.settings };
         }
+        if (type === "adaptive_tts/retry_primary") return {};
         if (type === "adaptive_tts/simulate") {
           return {
             selection: {
               provider: "tts.source",
               reason: "Persistent override",
               voice: request.override_voice,
+              voice_name: "Rachel",
             },
             backup: { provider: "tts.local", reason: "Backup provider" },
             rules: [{ name: "Evening", reason: "Manual override takes priority" }],
@@ -130,7 +132,7 @@ async function open(page, options = {}) {
 
 async function save(page) {
   await page.locator("#save-rules").click();
-  await expect(page.locator("#routing-status")).toHaveText("Routing rules saved.");
+  await expect(page.locator("#routing-status")).toHaveText("Changes saved.");
 }
 
 test("Configure targets the right entry and two successive saves survive a full reload", async ({ page }) => {
@@ -180,7 +182,7 @@ test("in-flight edits stay dirty and save against the acknowledged revision", as
   await expect(page.locator(".rule-name")).toHaveValue("Still editing");
   await page.locator("#save-rules").click();
   await page.evaluate(() => window.release());
-  await expect(page.locator("#routing-status")).toHaveText("Routing rules saved.");
+  await expect(page.locator("#routing-status")).toHaveText("Changes saved.");
   expect(await page.evaluate(() => window.server["tts.kitchen"][0].name)).toBe("Still editing");
 });
 
@@ -221,7 +223,7 @@ for (const mode of ["missing", "offline", "manual"]) {
     await open(page, { voice: "lost", offline: mode === "offline", manual: mode === "manual" });
     await expect(page.locator(".rule-voice")).toHaveValue("lost");
     if (mode === "manual") await page.locator("input.rule-voice").fill("opaque-123");
-    if (mode === "missing") await expect(page.locator(".warn")).toContainText("unavailable");
+    if (mode === "missing") await expect(page.locator(".rule .warn")).toContainText("unavailable");
     await page.locator(".rule-enabled").uncheck();
     await save(page);
     const rule = await page.evaluate(() => window.server["tts.kitchen"][0]);
@@ -434,7 +436,10 @@ test("status updates without a sensor, expires and unsubscribes on entity switch
   const request = await page.evaluate(() => {
     window.listeners[0].receive({
       reason: "Backup provider",
-      voice: "Piper",
+      voice: "piper-id",
+      voice_name: "Piper",
+      backup_since: "2026-01-01T10:00:00Z",
+      retry_at: { primary: "2026-01-01T10:03:00Z" },
       next_request: { voice: "soft", language: "en-US", until: "2030-01-01T10:00:00Z" },
       last_error: {
         reason: "First audio timed out",
@@ -448,6 +453,9 @@ test("status updates without a sensor, expires and unsubscribes on entity switch
   });
   expect(request).toEqual({ type: "adaptive_tts/subscribe_status", entity_id: "tts.kitchen" });
   await expect(page.locator("#active-voice")).toHaveText("Piper");
+  await expect(page.locator("#failover")).toContainText("Using backup since");
+  await page.locator("#retry-primary").click();
+  expect(await page.evaluate(() => window.calls.at(-1).type)).toBe("adaptive_tts/retry_primary");
   await expect(page.locator("#last-error")).toContainText("First audio timed out");
   await expect(page.locator("#last-error")).toContainText("Recovered with tts.local");
   await expect(page.locator("#pending")).toContainText("Until");
@@ -473,6 +481,7 @@ test("check voice uses the saved entity without speech or service calls", async 
   await page.locator("#simulate").click();
   await expect(page.locator("#sim-result")).toContainText("Manual override takes priority");
   await expect(page.locator("#sim-result")).toContainText("tts.local");
+  await expect(page.locator("#sim-result")).toContainText("Rachel");
   const calls = await page.evaluate(() => window.calls);
   expect(calls.find((item) => item.type === "adaptive_tts/simulate")).toMatchObject({
     entity_id: "tts.kitchen",

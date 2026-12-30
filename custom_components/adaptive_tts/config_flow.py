@@ -47,6 +47,7 @@ class AdaptiveTTSConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle an Adaptive TTS config flow."""
 
     VERSION = 2
+    MINOR_VERSION = 2
 
     @staticmethod
     @callback

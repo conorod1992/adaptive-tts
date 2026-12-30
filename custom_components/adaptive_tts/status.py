@@ -21,6 +21,7 @@ from .const import DOMAIN
 from .policy import ResolvedRequest, VoiceOverride
 from .providers import InvalidVoice, route_options, usable, validate_voice
 from .routing import language_matches
+from .settings import speech_settings
 
 if TYPE_CHECKING:
     from .tts import AdaptiveTTSEntity
@@ -28,9 +29,29 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 
-def describe_request(request: ResolvedRequest) -> dict:
+def voice_name(provider, language, voice):
+    if voice and provider:
+        try:
+            for item in (
+                provider.async_get_supported_voices(
+                    language or provider.default_language
+                )
+                or ()
+            ):
+                if item.voice_id == voice:
+                    return item.name or voice
+        except Exception:
+            pass
+    return voice
+
+
+def describe_request(request: ResolvedRequest, entity) -> dict:
+    provider = entity._underlying_for_entity_id(request.underlying_entity_id)
     return {
         "provider": request.underlying_entity_id,
+        "voice_name": voice_name(
+            provider, request.language, request.options.get("voice")
+        ),
         "voice": request.options.get("voice"),
         "language": request.language,
         "reason": request.reason,
@@ -40,11 +61,12 @@ def describe_request(request: ResolvedRequest) -> dict:
     }
 
 
-def _override(value: VoiceOverride | None) -> dict | None:
+def _override(value: VoiceOverride | None, provider) -> dict | None:
     if value is None:
         return None
     return {
         "voice": value.voice,
+        "voice_name": voice_name(provider, value.language, value.voice),
         "language": value.language,
         "until": value.until.isoformat() if value.until else None,
     }
@@ -64,6 +86,10 @@ class VoiceStatus:
         self._issues: dict[str, str] = {}
         self._failures: dict[str, int] = {}
         self._forget = {}
+        self._retry = {}
+        self._wake = {}
+        self._backup_since = None
+        self._primary_reason = None
         self._missing = {}
         self._confirmed_missing: set[str] = set()
         self._active = False
@@ -108,6 +134,11 @@ class VoiceStatus:
             cancel()
         self._forget.clear()
         self._failures.clear()
+        for cancel in self._wake.values():
+            cancel()
+        self._wake.clear()
+        self._retry.clear()
+        self._backup_since = None
         if updating:
             return
         for cancel in self._missing.values():
@@ -158,6 +189,9 @@ class VoiceStatus:
 
     def _forget_failure(self, key: str) -> None:
         self._failures.pop(key, None)
+        self._retry.pop(key, None)
+        if wake := self._wake.pop(key, None):
+            wake()
         if cancel := self._forget.pop(key, None):
             cancel()
 
@@ -189,25 +223,80 @@ class VoiceStatus:
             "rule_id": attempt.rule.rule_id if attempt.rule else None,
             "recovered_by": None,
         }
-        key = self._failure_key(attempt)
-        if self._active and key and reason == "Speech generation failed":
-            # A single failed message is weak evidence of a bad voice. Require
-            # repeated failures in a five-minute window, then expire the warning.
-            count = self._failures.get(key, 0)
-            self._forget_failure(key)
-            self._failures[key] = count + 1
-
-            @callback
-            def forget(_now):
-                self._forget.pop(key, None)
-                self._failures.pop(key, None)
-                self.refresh()
-
-            self._forget[key] = async_track_point_in_utc_time(
-                self.entity.hass, forget, dt_util.utcnow() + timedelta(minutes=5)
-            )
         self.refresh()
         return self.last_error
+
+    def cooling(self, key):
+        return key in self._retry and dt_util.utcnow() < self._retry[key]
+
+    def retry(self):
+        # Clearing a delay permits a probe. Keep the Repair until recovery.
+        for key in list(self._retry):
+            self._retry.pop(key, None)
+            if wake := self._wake.pop(key, None):
+                wake()
+        self.refresh()
+
+    def _count(self, key):
+        count = self._failures.get(key, 0) + 1
+        self._forget_failure(key)
+        self._failures[key] = count
+        now = dt_util.utcnow()
+        if count >= 2 and key == "primary" and not self.entity.provider_ids[1]:
+            return
+        if count >= 2 and key != "persistent":
+            delay = (3, 6, 12, 15)[min(count - 2, 3)]
+            self._retry[key] = now + timedelta(minutes=delay)
+            self._wake[key] = async_track_point_in_utc_time(
+                self.entity.hass, self.refresh, self._retry[key]
+            )
+            if key == "primary":
+                return
+
+        @callback
+        def forget(_now):
+            self._forget.pop(key, None)
+            self._forget_failure(key)
+            self.refresh()
+
+        self._forget[key] = async_track_point_in_utc_time(
+            self.entity.hass,
+            forget,
+            self._retry.get(key, now)
+            + timedelta(minutes=5 if count < 2 or key == "persistent" else 2),
+        )
+
+    def outcome(self, actual, failures):
+        """Count a provider failure once per message, even after voice retries."""
+        if not self._active:
+            return
+        primary, backup = self.entity.provider_ids
+        errors = [
+            (r, reason)
+            for r, reason in failures
+            if r.underlying_entity_id == primary
+            and reason
+            not in (
+                "No audio returned",
+                "Primary provider unavailable",
+                "Primary provider could not serve request",
+            )
+        ]
+        if actual and actual.underlying_entity_id == primary:
+            self._backup_since = None
+            self._forget_failure("primary")
+            for attempt, reason in errors:
+                if reason == "Speech generation failed" and (
+                    key := self._failure_key(attempt)
+                ):
+                    self._count(key)
+        else:
+            if actual and actual.underlying_entity_id == backup:
+                self._backup_since = self._backup_since or dt_util.utcnow()
+            if errors:
+                self._primary_reason = errors[-1][1]
+                self._count("primary")
+        self.refresh()
 
     def record(self, request: ResolvedRequest, error: dict | None = None) -> None:
         if key := self._failure_key(request):
@@ -218,14 +307,14 @@ class VoiceStatus:
                 "recovered_by": request.underlying_entity_id,
                 "recovery": request.reason,
             }
-        self.last = describe_request(request)
+        self.last = describe_request(request, self.entity)
         self.refresh()
 
     def describe(self, language: str | None = None) -> dict:
         """Expose selection without consuming a pending override or disclosing text."""
         entity = self.entity
         try:
-            current = describe_request(entity.resolve_request(language, {}))
+            current = describe_request(entity.resolve_request(language, {}), entity)
         except Exception:
             current = {
                 "reason": "Unavailable",
@@ -289,9 +378,22 @@ class VoiceStatus:
             **current,
             "last": self.last,
             "last_error": self.last_error,
-            "next_request": _override(entity.next_voice_override),
-            "persistent": _override(entity.persistent_voice_override),
+            "next_request": _override(entity.next_voice_override, primary),
+            "persistent": _override(entity.persistent_voice_override, primary),
             "suspended": suspended,
+            "blocked": bool(
+                suspended
+                and speech_settings(self.entry)["override_failure"] == "require_voice"
+            ),
+            "backup_since": self._backup_since.isoformat()
+            if self._backup_since
+            else None,
+            "retry_at": {
+                k: v.isoformat() for k, v in self._retry.items() if self.cooling(k)
+            },
+            "primary_error": self._primary_reason
+            if self._failures.get("primary", 0) >= 2
+            else None,
             "rule_errors": errors,
         }
 
@@ -330,7 +432,17 @@ class VoiceStatus:
                 f"{name} ({error})" for name, error in summary["rule_errors"].items()
             ),
         )
-        self._repair("invalid_override", summary["suspended"] or "")
+        self._repair(
+            "invalid_override", "" if summary["blocked"] else summary["suspended"] or ""
+        )
+        self._repair(
+            "blocked_override", summary["suspended"] if summary["blocked"] else ""
+        )
+        details = summary["primary_error"]
+        if details and self._backup_since:
+            since = dt_util.as_local(self._backup_since)
+            details += f". Using {backup_id} since {since:%Y-%m-%d %H:%M}"
+        self._repair("provider_failed", details or "")
         if catalog_changed:
             self.catalog_version += 1
         if catalog_changed or summary != self.current:

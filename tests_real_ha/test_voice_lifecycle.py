@@ -316,6 +316,8 @@ async def test_backup_is_opt_in_and_does_not_pollute_cache_or_preview(hass, wrap
     assert result["underlying_entity_id"] == BACKUP
     assert result["options"]["voice"] == "piper"
     source.rejected.clear()
+    assert entity.status.cooling("primary")
+    entity.status.retry()
     assert await speak(hass, entity, options={"speed": "fast"}) == b"default"
     sources.pop(PRIMARY)
     hass.states.async_set(PRIMARY, "unavailable")

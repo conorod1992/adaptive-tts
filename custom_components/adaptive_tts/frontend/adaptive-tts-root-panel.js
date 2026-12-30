@@ -313,6 +313,8 @@ class AdaptiveTtsRootPanel extends HTMLElement {
             </div>
             <div id="last" class="help"></div>
             <p class="help" id="last-error"></p>
+            <p class="help" id="failover"></p>
+            <button type="button" class="secondary" id="retry-primary" hidden>Retry primary now</button>
             <p id="issues" role="status"></p>
             ${simulatorFields}
             <details id="providers">
@@ -321,7 +323,7 @@ class AdaptiveTtsRootPanel extends HTMLElement {
                 <label class="field">Primary provider<select id="primary"></select></label>
                 <label class="field">Backup provider<select id="backup"></select></label>
               </div>
-              <p class="help">The backup receives the reply only if the primary fails before audio starts. Changing the primary clears its overrides and keeps the rules. Changing the backup resets its voices. Use Save routing rules below to apply changes.</p>
+              <p class="help">The backup receives the reply only if the primary fails before audio starts. Changing the primary clears its overrides and keeps the rules. Changing the backup resets its voices. Use Save changes below to apply changes.</p>
               <div id="speech-settings">${settingsFields}</div>
             </details>
           </div>
@@ -336,7 +338,7 @@ class AdaptiveTtsRootPanel extends HTMLElement {
           </div>
           <div id="rules" class="rules"></div>
           <div class="save-bar">
-            <button id="save-rules" disabled>Save routing rules</button>
+            <button id="save-rules" disabled>Save changes</button>
             <span id="routing-status" class="status" role="status"></span>
           </div>
         </ha-card>
@@ -366,6 +368,15 @@ class AdaptiveTtsRootPanel extends HTMLElement {
     };
     this._el("refresh").onclick = () => {
       if (!this._saving && !this._loading && this._confirmLeave()) void this._load();
+    };
+    this._el("retry-primary").onclick = async () => {
+      const entity_id = this._entityId;
+      try {
+        await this._hass.callWS({ type: "adaptive_tts/retry_primary", entity_id });
+        if (entity_id === this._entityId) this._setStatus("The next synthesis will retry the primary.");
+      } catch {
+        if (entity_id === this._entityId) this._setStatus("Could not reset retries.", true);
+      }
     };
     this._el("add-rule").onclick = () => this._addRule();
     this._el("save-rules").onclick = () => void this._save();
@@ -579,7 +590,7 @@ class AdaptiveTtsRootPanel extends HTMLElement {
     const ruleLabel = (item) => (item.rule_position ? item.rule_position + ". " + item.rule : item.rule);
     const voice = (item) =>
       item?.voice
-        ? [item.voice, item.language && languageName(item.language, this._hass.language)]
+        ? [item.voice_name || item.voice, item.language && languageName(item.language, this._hass.language)]
             .filter(Boolean)
             .join(" · ")
         : "None";
@@ -601,7 +612,7 @@ class AdaptiveTtsRootPanel extends HTMLElement {
     this._el("last").textContent = status.last
       ? "Last synthesis · " +
         [
-          status.last.voice || "Provider default",
+          status.last.voice_name || status.last.voice || "Provider default",
           status.last.provider,
           status.last.reason,
           ruleLabel(status.last),
@@ -609,6 +620,20 @@ class AdaptiveTtsRootPanel extends HTMLElement {
           .filter(Boolean)
           .join(" · ")
       : "";
+    const retries = Object.entries(status.retry_at || {});
+    this._el("failover").textContent = [
+      status.backup_since && "Using backup since " + new Date(status.backup_since).toLocaleString(),
+      status.primary_error,
+      ...retries.map(
+        ([key, time]) =>
+          (key === "primary" ? "Primary" : "Rule voice") +
+          " will retry on demand after " +
+          new Date(time).toLocaleTimeString(),
+      ),
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    this._el("retry-primary").hidden = !retries.length;
     const error = status.last_error;
     this._el("last-error").textContent = error
       ? [
@@ -627,7 +652,10 @@ class AdaptiveTtsRootPanel extends HTMLElement {
       this._engineMetadata.primary_available === false
         ? "Primary provider unavailable. Saved voice IDs are preserved."
         : "",
-      status.suspended ? "Override suspended. " + status.suspended : "",
+      status.suspended
+        ? (status.blocked ? "Speech blocked. Change or clear the required voice. " : "Override suspended. ") +
+          status.suspended
+        : "",
       ...Object.entries(status.rule_errors || {}).map(([name, error]) => name + " — " + error),
     ]
       .filter(Boolean)
@@ -1078,7 +1106,7 @@ class AdaptiveTtsRootPanel extends HTMLElement {
         this._dirty = false;
         this._rules = structuredClone(this._base);
         this._renderRules();
-        this._setStatus("Routing rules saved.", false, true);
+        this._setStatus("Changes saved.", false, true);
       }
       if (changing) void this._providerReloaded(entityId);
     } catch (err) {

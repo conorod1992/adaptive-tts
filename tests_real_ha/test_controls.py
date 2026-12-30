@@ -278,7 +278,7 @@ async def test_entry_title_and_preserved_user_names(hass, wrapper):
 
 async def test_upgrade_preserves_registry_and_area(hass, wrapper):
     """Simulate 2.4 registry rows with no parent device and a saved voice."""
-    entry, _ = wrapper
+    entry, sources = wrapper
     entity = get(hass, entry)
     registry = er.async_get(hass)
     devices = dr.async_get(hass)
@@ -296,6 +296,11 @@ async def test_upgrade_preserves_registry_and_area(hass, wrapper):
     assert await hass.config_entries.async_unload(entry.entry_id)
     for k in ids:
         registry.async_update_entity(k, device_id=None)
+    hass.config_entries.async_update_entry(entry, minor_version=1)
+    sources[PRIMARY].async_get_supported_voices = lambda language: [
+        Voice("soft", "Whisper"),
+        Voice("default", "Default"),
+    ]
     devices.async_remove_device(old)
     registry.async_update_entity(ids[0], area_id=area.id)
     registry.async_update_entity(ids[2], name="Favourite")
@@ -308,6 +313,15 @@ async def test_upgrade_preserves_registry_and_area(hass, wrapper):
     assert devices.async_get(registry.async_get(ids[0]).device_id).area_id == area.id
     assert get(hass, entry).persistent_voice_override.voice == "soft"
     assert await speak(hass, get(hass, entry)) == b"soft"
+    assert entry.minor_version == 2
+    assert hass.states.get(ids[2]).state == "en-US · soft"
+    await hass.services.async_call(
+        "select",
+        "select_option",
+        {"entity_id": ids[2], "option": "en-US · default"},
+        blocking=True,
+    )
+    assert get(hass, entry).persistent_voice_override.voice == "default"
 
 
 async def test_filter_voice_names_and_legacy_id_choice(hass, wrapper):
@@ -338,6 +352,13 @@ async def test_filter_voice_names_and_legacy_id_choice(hass, wrapper):
         blocking=True,
     )
     assert entity.persistent_voice_override.voice == "v1"
+    assert entity.status.current["voice_name"] == "Rachel"
+    assert entity.status.current["persistent"]["voice_name"] == "Rachel"
+    sensor = er.async_get(hass).async_get_entity_id(
+        "sensor", DOMAIN, f"{entry.entry_id}_active_voice"
+    )
+    assert hass.states.get(sensor).state == "Rachel"
+    assert hass.states.get(sensor).attributes["voice"] == "v1"
     # Hiding a language must neither drop the active voice nor expose its ID.
     await configure(
         hass, entry, **{CONF_SPEECH_SETTINGS: {"select_languages": ["en-US"]}}
@@ -407,6 +428,8 @@ async def test_status_subscription_and_simulator_without_sensor(
     ] == "second"
     result = await simulate(override="none", requested_voice="default")
     assert result["selection"]["reason"] == "Requested voice"
+    assert not result["warning"]
+    assert (await simulate(override="none", requested_voice="bogus"))["warning"]
     assert result["backup"]["voice"] == "piper"
     assert "explicit voice" in result["rules"][0]["reason"]
     custom = await simulate(override="custom", override_voice="soft")
@@ -545,3 +568,133 @@ async def test_replaced_overrides_do_not_inherit_pending_failures(hass, wrapper)
     assert issues.async_get_issue(DOMAIN, key)
     await entity.async_clear_voice_override()
     assert not issues.async_get_issue(DOMAIN, key)
+
+
+async def test_backoff_recovery_and_retry(hass, wrapper, freezer, hass_ws_client):
+    entry, sources = wrapper
+    entity = await configure(hass, entry, **{CONF_BACKUP: BACKUP})
+    source = sources[PRIMARY]
+    source.rejected.add("default")
+    issues = ir.async_get(hass)
+    key = f"{entry.entry_id}_provider_failed"
+    assert await speak(hass, entity, "1") == b"piper"
+    assert not issues.async_get_issue(DOMAIN, key)
+    since = entity.status.current["backup_since"]
+    assert since
+    assert await speak(hass, entity, "2") == b"piper"
+    assert issues.async_get_issue(DOMAIN, key)
+    assert await speak(hass, entity, "3") == b"piper"
+    assert entity.status.current["backup_since"] == since
+    assert len(source.calls) == 2
+    await advance(hass, freezer, 181)
+    assert not entity.status.cooling("primary")
+    assert await speak(hass, entity, "4") == b"piper"
+    assert len(source.calls) == 3
+    await advance(hass, freezer, 181)
+    assert entity.status.cooling("primary")
+    source.rejected.clear()
+    client = await hass_ws_client(hass)
+    await client.send_json_auto_id(
+        {"type": "adaptive_tts/retry_primary", "entity_id": entity.entity_id}
+    )
+    assert (await client.receive_json())["success"]
+    assert len(source.calls) == 3
+    assert await speak(hass, entity, "5") == b"default"
+    assert not entity.status.current["backup_since"]
+    assert not issues.async_get_issue(DOMAIN, key)
+
+
+async def test_failing_provider_without_backup_still_speaks_on_recovery(hass, wrapper):
+    entry, sources = wrapper
+    entity = get(hass, entry)
+    source = sources[PRIMARY]
+    source.rejected.add("default")
+    key = f"{entry.entry_id}_provider_failed"
+    for _ in range(2):
+        with pytest.raises(HomeAssistantError):
+            await entity.async_get_tts_audio("Hello", "en-US", {})
+    assert ir.async_get(hass).async_get_issue(DOMAIN, key)
+    source.rejected.clear()
+    assert await speak(hass, entity) == b"default"
+    assert not ir.async_get(hass).async_get_issue(DOMAIN, key)
+
+
+async def test_rule_cooldown_does_not_cache_fallback(hass, wrapper, freezer):
+    entry, sources = wrapper
+    entity = get(hass, entry)
+    hass.states.async_set("input_boolean.night", "on")
+    source = sources[PRIMARY]
+    source.rejected.add("soft")
+    for message in ("first", "second", "third"):
+        assert await speak(hass, entity, message) == b"default"
+    assert len(source.calls) == 5
+    source.rejected.clear()
+    await advance(hass, freezer, 181)
+    assert await speak(hass, entity, "third") == b"soft"
+    assert not entity.status.current["rule_errors"]
+
+
+async def test_filter_mismatch_and_blocked_override(hass, wrapper):
+    entry, sources = wrapper
+    entity = await configure(
+        hass,
+        entry,
+        **{
+            CONF_SPEECH_SETTINGS: {
+                "select_languages": ["fr-FR"],
+                "override_failure": "require_voice",
+            }
+        },
+    )
+    select = er.async_get(hass).async_get_entity_id(
+        "select", DOMAIN, f"{entry.entry_id}_voice"
+    )
+    assert "en-US · soft" in hass.states.get(select).attributes["options"]
+    await set_voice(hass, entity, "until_changed")
+    sources[PRIMARY].voices.remove("soft")
+    entity.status.refresh()
+    assert entity.status.current["blocked"]
+    assert ir.async_get(hass).async_get_issue(
+        DOMAIN, f"{entry.entry_id}_blocked_override"
+    )
+
+
+@pytest.mark.parametrize(
+    "case", ["missing", "incompatible", "strict", "duplicate", "broken", "none"]
+)
+async def test_no_deadline_without_a_distinct_alternative(
+    hass, wrapper, monkeypatch, case
+):
+    entry, sources = wrapper
+    source = sources[PRIMARY]
+    backup = sources[BACKUP]
+    entity = await configure(
+        hass,
+        entry,
+        **{
+            CONF_BACKUP: BACKUP if case not in ("none", "duplicate") else None,
+            CONF_ROUTING_RULES: [rule(voice="default")],
+            CONF_SPEECH_SETTINGS: {"override_failure": "require_voice"},
+        },
+    )
+    if case == "strict":
+        await set_voice(hass, entity, "until_changed")
+    elif case == "duplicate":
+        hass.states.async_set("input_boolean.night", "on")
+    elif case == "missing":
+        backup._attr_available = False
+    elif case == "incompatible":
+        backup._attr_supported_languages = ["fr-FR"]
+    elif case == "broken":
+        backup._attr_supported_languages = None
+    original = source.async_get_tts_audio
+
+    async def slow(*args):
+        await asyncio.sleep(0.06)
+        return await original(*args)
+
+    source.async_get_tts_audio = slow
+    monkeypatch.setattr(type(entity), "first_audio_timeout", 0.02)
+    assert await speak(hass, entity) == (b"soft" if case == "strict" else b"default")
+    assert len(source.calls) == 1
+    assert not backup.calls

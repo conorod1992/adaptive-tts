@@ -54,6 +54,14 @@
       "title": "Repeated voice override failures for {name}",
       "description": "{details}. The override is still saved. Try another voice or clear it in Adaptive TTS."
     },
+    "provider_failed": {
+      "title": "Repeated speech provider failures for {name}",
+      "description": "{details}. Check the primary provider’s connection, credentials and remaining credit. If a delay is active, choose Retry primary now in Adaptive TTS after fixing the problem."
+    },
+    "blocked_override": {
+      "title": "Voice override is blocking speech for {name}",
+      "description": "Require the selected voice prevents fallback. Clear the override, choose a working voice or allow fallback to restore speech.\n\n{details}"
+    },
     "invalid_override": {
       "title": "Voice override suspended for {name}",
       "description": "Select another voice or clear the override in Adaptive TTS. The saved override will resume if the voice returns.\n\n{details}"

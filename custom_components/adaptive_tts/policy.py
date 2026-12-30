@@ -93,6 +93,7 @@ class PreparedPolicy:
     bound: PolicySnapshot | None = None
     actual: ResolvedRequest | None = None
     catalog: tuple | None = None
+    key: str | None = None
 
     def bind(self) -> PolicySnapshot:
         if self.bound is None:
@@ -113,4 +114,18 @@ class PreparedPolicy:
         if self.catalog is None:
             owner = self.owner()
             self.catalog = owner.cache_catalog(policy) if owner else ()
-        return policy.cache_key(self.nonce, self.catalog)
+            if owner and (selected := owner.cache_request(self, policy)):
+                self.key = "adaptive-v5:" + json.dumps(
+                    (
+                        policy.primary_key,
+                        selected.language,
+                        selected.options,
+                        self.nonce
+                        if policy.override_scope == SCOPE_NEXT_REQUEST
+                        else None,
+                    ),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    default=str,
+                )
+        return self.key or policy.cache_key(self.nonce, self.catalog)

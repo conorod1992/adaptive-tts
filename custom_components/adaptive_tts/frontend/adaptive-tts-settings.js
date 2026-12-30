@@ -13,7 +13,7 @@ export const settingsFields = `
   <div class="settings">
     <label class="field">First audio timeout (seconds)
       <input id="audio-timeout" type="number" min="1" max="120" required>
-      <span class="help">Each attempt gets 1–120 seconds. Time waiting for Assist to write the reply is excluded.</span>
+      <span class="help">Applies only when another voice or provider can take over. Streaming providers get timed from the first sentence while Assist continues writing.</span>
     </label>
     <label class="field">If a manual override fails
       <select id="override-failure">
@@ -34,6 +34,7 @@ export const settingsFields = `
   </div>
   <h3>Dashboard voice dropdown</h3>
   <p class="help">Choose which languages to list. Leave all unchecked to show every language. This only changes the dashboard choices.</p>
+  <p class="warn" id="filter-warning"></p>
   <div id="select-languages" role="group" aria-label="Dashboard languages"></div>
   <label><input id="voice-ids" type="checkbox"> Use voice IDs instead of names for existing automations</label>`;
 
@@ -63,7 +64,14 @@ export class SpeechSettings {
 
   renderLanguages(primary) {
     const container = this.el("select-languages");
-    const languages = new Set([...(primary.supported_languages || []), ...this.languages]);
+    const available = primary.supported_languages || [];
+    const warn = () =>
+      (this.el("filter-warning").textContent =
+        available.length && this.languages.size && !available.some((code) => this.languages.has(code))
+          ? "No selected language matches this provider. The dropdown will show all available languages."
+          : "");
+    warn();
+    const languages = new Set([...available, ...this.languages]);
     container.replaceChildren();
     for (const code of languages) {
       const field = document.createElement("label");
@@ -71,7 +79,11 @@ export class SpeechSettings {
       check.type = "checkbox";
       check.value = code;
       check.checked = this.languages.has(code);
-      check.oninput = () => (check.checked ? this.languages.add(code) : this.languages.delete(code));
+      check.oninput = () => {
+        if (check.checked) this.languages.add(code);
+        else this.languages.delete(code);
+        warn();
+      };
       field.append(check, this.label(code));
       container.append(field);
     }

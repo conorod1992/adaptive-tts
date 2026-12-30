@@ -50,7 +50,7 @@ async def test_live_panel(hass, wrapper, hass_client, hass_access_token):
                 await panel.locator(".rule-name").fill(name)
                 await panel.locator("#save-rules").click()
                 await expect(panel.locator("#routing-status")).to_have_text(
-                    "Routing rules saved."
+                    "Changes saved."
                 )
                 assert entry.options[CONF_ROUTING_RULES][0]["name"] == name
             await panel.locator("#providers summary").click()
@@ -60,7 +60,7 @@ async def test_live_panel(hass, wrapper, hass_client, hass_access_token):
             await panel.locator('#select-languages input[value="en-US"]').check()
             await panel.locator("#save-rules").click()
             await expect(panel.locator("#routing-status")).to_have_text(
-                "Routing rules saved."
+                "Changes saved."
             )
             await expect(panel.locator("#engine option")).to_have_count(
                 3, timeout=15000

@@ -448,6 +448,24 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
             available,
         )
 
+    def cache_request(self, prepared, policy):
+        """Hash only effective speech. Healthy hits remain usable during cooldown."""
+        stream = in_flight_result(self.hass, prepared)
+        if stream is None or self.retired or not policy.available:
+            return None
+        try:
+            return next(
+                primary_requests(
+                    self._underlying_for_entity_id(policy.underlying_entity_id),
+                    policy,
+                    stream.language,
+                    stream.options,
+                ),
+                None,
+            )
+        except Exception:
+            return None
+
     def cache_catalog(self, policy: PolicySnapshot) -> tuple:
         """Fingerprint changing capabilities only for requests using HA's cache."""
         if self.retired:
@@ -692,7 +710,44 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
         self.status.stop()
         self._conditional_voice_router.async_unload()
 
-    def _attempts(
+    def _attempts(self, snapshot, language, options, on_unavailable=None):
+        """Only skip a failing choice when another valid attempt exists."""
+        choices = []
+        try:
+            for candidate in self._candidates(
+                snapshot, language, options, on_unavailable
+            ):
+                # A rule may already specify exactly the ordinary defaults.
+                if not any(
+                    (c.underlying_entity_id, c.language, c.options)
+                    == (
+                        candidate.underlying_entity_id,
+                        candidate.language,
+                        candidate.options,
+                    )
+                    for c in choices
+                ):
+                    choices.append(candidate)
+        except Exception:
+            if not choices:
+                raise
+        if not choices:
+            return
+        first = choices[0]
+        if self.status.cooling("primary") and any(
+            c.underlying_entity_id == snapshot.backup for c in choices
+        ):
+            choices.sort(key=lambda c: c.underlying_entity_id != snapshot.backup)
+        if (
+            first.rule
+            and self.status.cooling(f"rule:{first.rule.rule_id}")
+            and len(choices) > 1
+        ):
+            choices.remove(first)
+            choices.append(first)
+        yield from choices
+
+    def _candidates(
         self,
         snapshot: PolicySnapshot,
         language: str | None,
@@ -704,9 +759,14 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
         strict = snapshot.require_voice and snapshot.voice_override is not None
         if snapshot.available and usable(primary):
             try:
-                yield from primary_requests(primary, snapshot, locale, options or {})
+                offered = False
+                for candidate in primary_requests(
+                    primary, snapshot, locale, options or {}
+                ):
+                    offered = True
+                    yield candidate
             except Exception as err:
-                if on_unavailable:
+                if not offered and on_unavailable:
                     on_unavailable("Primary provider could not serve request")
                 if strict or not snapshot.backup:
                     if isinstance(err, HomeAssistantError):
@@ -774,10 +834,12 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
                     )
 
         failure = None
+        failures = []
 
         def failed(attempt: ResolvedRequest, reason: str) -> None:
             nonlocal failure
             failure = self.status.failed(attempt, reason)
+            failures.append((attempt, reason))
 
         def skipped_primary(reason: str) -> None:
             if failure is None:
@@ -791,19 +853,27 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
                     reason,
                 )
 
-        actual, response = await synthesize(
-            self._attempts(
-                snapshot, request.language, request.options, skipped_primary
-            ),
-            self._underlying_for_entity_id,
-            request.message_gen,
-            failed,
-            self.first_audio_timeout,
-        )
+        actual = None
+        try:
+            actual, response = await synthesize(
+                self._attempts(
+                    snapshot, request.language, request.options, skipped_primary
+                ),
+                self._underlying_for_entity_id,
+                request.message_gen,
+                failed,
+                self.first_audio_timeout,
+            )
+        finally:
+            self.status.outcome(actual, failures)
         if prepared is not None:
             prepared.actual = actual
             if (
                 failure is not None
+                or (
+                    prepared.key is not None
+                    and actual != self.cache_request(prepared, snapshot)
+                )
                 or prepared.bind().override_scope == SCOPE_NEXT_REQUEST
                 or actual.underlying_entity_id == snapshot.backup
                 or (

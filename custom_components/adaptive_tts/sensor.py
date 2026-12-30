@@ -39,7 +39,11 @@ class ActiveVoiceSensor(SensorEntity):
 
     @property
     def native_value(self):
-        return str(self._status.current.get("voice") or "Provider default")[:255]
+        return str(
+            self._status.current.get("voice_name")
+            or self._status.current.get("voice")
+            or "Provider default"
+        )[:255]
 
     @property
     def available(self):

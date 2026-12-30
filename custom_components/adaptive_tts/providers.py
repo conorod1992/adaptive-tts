@@ -47,7 +47,10 @@ def provider_defaults(provider: TextToSpeechEntity) -> dict[str, Any]:
     return {
         key: value
         for key, value in (provider.default_options or {}).items()
-        if key not in PREFERRED_OUTPUT_OPTIONS and key != CACHE_POLICY_OPTION
+        # OpenAI reads its native format from the merged provider defaults.
+        # Caller conversion preferences are still handled exclusively by Core.
+        if (key == ATTR_PREFERRED_FORMAT or key not in PREFERRED_OUTPUT_OPTIONS)
+        and key != CACHE_POLICY_OPTION
     }
 
 

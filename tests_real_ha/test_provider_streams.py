@@ -10,13 +10,17 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import httpx
+import openai
 import pytest
 from elevenlabs.core import ApiError
 from hass_nabucasa.voice import Voice, VoiceReturnError
 from homeassistant.components.cloud.tts import CloudTTSEntity
 from homeassistant.components.elevenlabs.tts import ElevenLabsTTSEntity
+from homeassistant.components.openai_conversation import tts as openai_tts
 from homeassistant.components.tts import TTSAudioRequest, TTSAudioResponse
 from homeassistant.components.wyoming import tts as wyoming
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 
 from custom_components.adaptive_tts.const import (
@@ -55,8 +59,7 @@ class Reply:
         await self.waiting.wait()
         self.failed = True
         if self.stall:
-            # Finish the input so that only the transport is holding us up.
-            self.resume.set()
+            # Only the fallback can release the second sentence.
             try:
                 await asyncio.Event().wait()
             finally:
@@ -216,3 +219,90 @@ async def test_real_background_reader_failure(
     if provider == "override":
         assert last["reason"] == "Provider default"
         assert entity.persistent_voice_override.voice == "soft"
+
+
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("credits", "Provider quota exhausted"),
+        ("access", "Provider access denied"),
+        ("limit", "Provider rate limit reached"),
+        ("network", "Provider connection failed"),
+        ("timeout", "First audio timed out"),
+        ("openai", "Provider connection failed"),
+        ("openai_timeout", "First audio timed out"),
+        ("openai_slow", None),
+    ],
+)
+async def test_real_sdk_failures_and_slow_last_attempt(
+    hass, wrapper, monkeypatch, fault, reason
+):
+    entry, sources = wrapper
+    request = httpx.Request("POST", "https://example.invalid/")
+    if fault.startswith("openai"):
+        client = Mock()
+        provider = openai_tts.OpenAITTSEntity.__new__(openai_tts.OpenAITTSEntity)
+        provider.entry = SimpleNamespace(runtime_data=client)
+        provider.subentry = SimpleNamespace(data={openai_tts.CONF_CHAT_MODEL: "test"})
+
+        @asynccontextmanager
+        async def create(**kwargs):
+            if fault == "openai":
+                raise openai.APIConnectionError(request=request)
+            if fault == "openai_timeout":
+                raise openai.APITimeoutError(request=request)
+
+            async def parts():
+                await asyncio.sleep(0.06)
+                yield b"slow"
+
+            yield SimpleNamespace(iter_bytes=parts)
+
+        client.audio.speech.with_streaming_response.create = create
+        voice = "alloy"
+    else:
+        reply = Reply(stall=False)
+
+        async def fail():
+            if fault == "network":
+                raise httpx.ConnectError("private")
+            if fault == "timeout":
+                raise httpx.ReadTimeout("private")
+            raise ApiError(
+                status_code={"credits": 401, "access": 403, "limit": 429}[fault],
+                body={
+                    "detail": {
+                        "status": "quota_exceeded" if fault == "credits" else "private"
+                    }
+                },
+            )
+
+        reply.fail = fail
+        provider = elevenlabs_provider(reply)
+        voice = "soft"
+    provider.hass = hass
+    sources[PRIMARY] = provider
+    hass.states.async_set("input_boolean.night", "on")
+    hass.config_entries.async_update_entry(
+        entry, options={CONF_ROUTING_RULES: [rule(voice=voice)]}
+    )
+    await hass.async_block_till_done()
+    entity = hass.data[DOMAIN][DATA_ENTITIES][entry.entry_id]
+    if reason is None:
+        monkeypatch.setattr(type(entity), "first_audio_timeout", 0.02)
+        assert await entity.async_get_tts_audio("Slow.", "en-US", {}) == (
+            "mp3",
+            b"slow",
+        )
+        return
+    for _ in range(2):
+        if fault.startswith("openai"):
+            with pytest.raises(HomeAssistantError):
+                await entity.async_get_tts_audio("Speech.", "en-US", {})
+        else:
+            assert (await entity.async_get_tts_audio("Speech.", "en-US", {}))[
+                1
+            ] == b"Speech."
+        assert entity.status.last_error["reason"] == reason
+        assert not entity.status.current["rule_errors"]
+        assert "private" not in str(entity.status.current)

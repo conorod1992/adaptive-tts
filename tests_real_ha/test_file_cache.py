@@ -133,3 +133,36 @@ async def test_late_fallback_cannot_overwrite_newer_healthy_result(hass, wrapper
     entity = await cold_start(hass, entry, manager)
     assert await speak(hass, entity, "Race") == b"default"
     assert len(sources[PRIMARY].calls) == 2
+
+
+async def test_cache_depends_on_winning_audio_only(hass, wrapper):
+    from custom_components.adaptive_tts.const import (
+        CONF_ROUTING_RULES,
+        CONF_SPEECH_SETTINGS,
+    )
+    from tests_real_ha.providers import rule
+    from tests_real_ha.test_controls import configure
+
+    entry, sources = wrapper
+    hass.states.async_set("input_boolean.night", "on")
+    entity = get(hass, entry)
+    assert await speak(hass, entity) == b"soft"
+    for routes in [
+        [rule(name="Renamed")],
+        [rule(id="first", enabled=False), rule()],
+        [rule(), rule(id="second", voice="other")],
+    ]:
+        entity = await configure(
+            hass,
+            entry,
+            **{
+                CONF_ROUTING_RULES: routes,
+                CONF_BACKUP: BACKUP,
+                CONF_SPEECH_SETTINGS: {"backup_voices": {"en-US": "other"}},
+            },
+        )
+        assert await speak(hass, entity) == b"soft"
+        assert len(sources[PRIMARY].calls) == 1
+    entity = await configure(hass, entry, **{CONF_ROUTING_RULES: [rule(speed=0.8)]})
+    assert await speak(hass, entity) == b"soft"
+    assert len(sources[PRIMARY].calls) == 2
