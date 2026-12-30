@@ -18,7 +18,7 @@ from homeassistant.helpers.event import (
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
-from .policy import LONG_PROVIDER_TIMEOUT, LONG_TIMEOUT, ResolvedRequest, VoiceOverride
+from .policy import ResolvedRequest, VoiceOverride
 from .providers import InvalidVoice, route_options, usable, validate_voice
 from .routing import language_matches
 from .settings import speech_settings
@@ -88,10 +88,9 @@ class VoiceStatus:
         self._forget = {}
         self._retry = {}
         self._wake = {}
-        self._recovery_pending = False
         self._last_backup_at = None
         self._backup_since = None
-        self._primary_reason = None
+        self._primary_errors = {}
         self._missing = {}
         self._confirmed_missing: set[str] = set()
         self._active = False
@@ -202,6 +201,7 @@ class VoiceStatus:
         self._repair("missing_provider", ", ".join(sorted(self._confirmed_missing)))
 
     def _forget_failure(self, key: str) -> None:
+        self._primary_errors.pop(key, None)
         self._failures.pop(key, None)
         self._retry.pop(key, None)
         if wake := self._wake.pop(key, None):
@@ -212,7 +212,7 @@ class VoiceStatus:
     def override_changed(self) -> None:
         self._forget_failure("persistent")
 
-    def _failure_key(self, request: ResolvedRequest) -> str | None:
+    def failure_key(self, request: ResolvedRequest) -> str | None:
         """A late result must not flag or clear a newer override or edited rule."""
         if request.rule and any(
             route is request.rule
@@ -247,16 +247,22 @@ class VoiceStatus:
     def _base(key):
         return (
             key.split(":", 1)[1]
-            if key.startswith(("soft:", "long:", "short:"))
+            if key.startswith(("soft:", "long:", "short:", "stream:"))
             else key
         )
 
-    def bypass(self, key, long_message=False):
-        scope = "long" if long_message else "short"
+    @staticmethod
+    def _suffix(key):
+        return {
+            "short": " (short messages)",
+            "long": " (long messages)",
+            "stream": " (live replies)",
+        }.get(key.partition(":")[0], "")
+
+    def bypass(self, key, scope="short"):
         return any(self.cooling(k) for k in (key, f"soft:{key}", f"{scope}:{key}"))
 
-    def _success(self, key, long_message):
-        scope = "long" if long_message else "short"
+    def _success(self, key, scope):
         for k in (key, f"soft:{key}", f"{scope}:{key}"):
             self._forget_failure(k)
 
@@ -268,21 +274,22 @@ class VoiceStatus:
                 wake()
         self.refresh()
 
-    def _count(self, key):
+    def _count(self, key, *, allow_retry=True):
         count = self._failures.get(key, 0) + 1
         self._forget_failure(key)
         self._failures[key] = count
         now = dt_util.utcnow()
-        if count >= 2 and key == "primary" and not self.entity.provider_ids[1]:
-            return
-        if count >= 2 and key != "persistent":
+        primary = self._base(key) == "primary"
+        if count >= 2 and allow_retry and (not primary or self.entity.provider_ids[1]):
             delay = (3, 6, 12, 15)[min(count - 2, 3)]
             self._retry[key] = now + timedelta(minutes=delay)
             self._wake[key] = async_track_point_in_utc_time(
                 self.entity.hass, self.refresh, self._retry[key]
             )
-            if key == "primary":
-                return
+        # Sparse household announcements can be hours apart. Only actual
+        # primary success clears outage evidence, never a delay expiring.
+        if primary:
+            return
 
         @callback
         def forget(_now):
@@ -297,7 +304,7 @@ class VoiceStatus:
             + timedelta(minutes=5 if count < 2 or key == "persistent" else 2),
         )
 
-    def outcome(self, actual, failures, defaults, long_message=False):
+    def outcome(self, actual, failures, snapshot, scope):
         """Count a provider failure once per message, even after voice retries."""
         if not self._active:
             return
@@ -313,54 +320,65 @@ class VoiceStatus:
                 "Primary provider could not serve request",
             )
         ]
-        latency = {"First audio timed out": "short", LONG_TIMEOUT: "long"}
+        latency = ("First audio timed out", "Provider timed out")
         ambiguous = ("Provider refused request", "Cloud speech request failed")
         if actual and actual.underlying_entity_id == primary:
             self._backup_since = None
-            self._recovery_pending = False
-            self._success("primary", long_message)
+            self._success("primary", scope)
             for attempt, reason in errors:
-                if not (key := self._failure_key(attempt)):
+                if not (key := self.failure_key(attempt)):
                     continue
-                if reason == "Speech generation failed":
+                if reason == "Speech generation failed" or (
+                    key == "persistent" and reason in ambiguous
+                ):
                     self._count(key)
-                elif attempt.rule and (reason in latency or reason in ambiguous):
+                elif attempt.rule and (
+                    reason == "First audio timed out" or reason in ambiguous
+                ):
                     # Only the selected route failed. Avoid a broken-rule
                     # Repair on inconclusive evidence, even after a retry.
-                    self._count(f"{latency.get(reason, 'soft')}:{key}")
+                    prefix = scope if reason in latency else "soft"
+                    self._count(f"{prefix}:{key}")
         else:
             if actual and actual.underlying_entity_id == backup:
-                self._recovery_pending = True
                 self._last_backup_at = dt_util.utcnow()
                 self._backup_since = self._backup_since or self._last_backup_at
             for attempt, reason in reversed(errors):
                 ordinary = (
-                    attempt.reason == "Provider default" or attempt.options == defaults
+                    attempt.reason == "Provider default"
+                    or attempt.options == snapshot.defaults
                 )
-                if reason in latency or reason == LONG_PROVIDER_TIMEOUT:
-                    if ordinary and backup:
-                        self._count(f"{latency.get(reason, 'long')}:primary")
-                        break
+                if reason in latency:
+                    if not ordinary and reason == "First audio timed out":
+                        continue
+                    key = f"{scope}:primary"
+                elif ordinary or reason not in ("Speech generation failed", *ambiguous):
+                    key = "primary"
+                else:
                     continue
-                if ordinary or reason not in ("Speech generation failed", *ambiguous):
-                    self._primary_reason = reason
-                    self._count("primary")
-                    break
+                self._count(key)
+                if self._failures[key] >= 2:
+                    self._primary_errors[key] = reason + self._suffix(key)
+                break
             else:
                 for attempt, reason in errors:
                     if (
-                        reason == "Speech generation failed"
-                        and self._failure_key(attempt) == "persistent"
+                        reason in ("Speech generation failed", *ambiguous)
+                        and self.failure_key(attempt) == "persistent"
+                        and snapshot.require_voice
+                        and actual is None
                     ):
-                        self._count("persistent")
+                        # A required override cannot be bypassed. Report the
+                        # failed request without claiming the voice is invalid.
+                        self._count("persistent", allow_retry=False)
                         break
         self.refresh()
 
     def record(
-        self, request: ResolvedRequest, error: dict | None = None, long_message=False
+        self, request: ResolvedRequest, error: dict | None = None, scope="short"
     ) -> None:
-        if key := self._failure_key(request):
-            self._success(key, long_message)
+        if key := self.failure_key(request):
+            self._success(key, scope)
         if error is not None and error is self.last_error:
             self.last_error = {
                 **error,
@@ -436,6 +454,7 @@ class VoiceStatus:
                     pass  # Unknown metadata is not evidence that a voice was removed.
         labels = {f"rule:{route.rule_id}": route.label for route in router.routes}
         labels["primary"] = "Primary"
+        labels["persistent"] = "Manual override"
         retry_at = {k: v.isoformat() for k, v in self._retry.items() if self.cooling(k)}
         active_backup = (
             entity.provider_ids[1]
@@ -459,24 +478,13 @@ class VoiceStatus:
             "last_backup_at": self._last_backup_at.isoformat()
             if self._last_backup_at
             else None,
-            "recovery_pending": bool(
-                self._recovery_pending and not (self._backup_since and active_backup)
-            ),
+            "recovery_pending": bool(self._backup_since and not active_backup),
             "retry_at": retry_at,
             "retry_labels": {
-                k: labels.get(self._base(k), "Rule voice")
-                + (
-                    " (long messages)"
-                    if k.startswith("long:")
-                    else " (short messages)"
-                    if k.startswith("short:")
-                    else ""
-                )
+                k: labels.get(self._base(k), "Rule voice") + self._suffix(k)
                 for k in retry_at
             },
-            "primary_error": self._primary_reason
-            if self._failures.get("primary", 0) >= 2
-            else None,
+            "primary_error": ", ".join(self._primary_errors.values()) or None,
             "rule_errors": errors,
         }
 
@@ -496,8 +504,6 @@ class VoiceStatus:
     def _publish(self, catalog_changed: bool) -> None:
         entity = self.entity
         summary = self.describe()
-        if not summary["backup_since"]:
-            self._backup_since = None
         primary_id, backup_id = entity.provider_ids
         missing = []
         if not usable(entity._underlying):
@@ -524,6 +530,8 @@ class VoiceStatus:
             "blocked_override", summary["suspended"] if summary["blocked"] else ""
         )
         details = summary["primary_error"]
+        if details and "timed out" in details:
+            details += ". Check provider latency and the first audio timeout"
         if details and summary["backup_since"]:
             since = dt_util.as_local(self._backup_since)
             details += f". Using {backup_id} since {since:%Y-%m-%d %H:%M}"

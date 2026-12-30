@@ -12,13 +12,15 @@ from weakref import ref
 from .const import SCOPE_NEXT_REQUEST
 from .routing import RoutingVoice
 
-LONG_MESSAGE_CHARS = 500
-LONG_PROVIDER_TIMEOUT = "Provider timed out on a long message"
-LONG_TIMEOUT = "First audio timed out on a long message"
-
-
 if TYPE_CHECKING:
     from .tts import AdaptiveTTSEntity
+
+LONG_MESSAGE_CHARS = 500
+
+
+def message_scope(message: str) -> str:
+    """Classify a completed message once, before choosing a provider."""
+    return "long" if len(message) >= LONG_MESSAGE_CHARS else "short"
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +102,7 @@ class PreparedPolicy:
     actual: ResolvedRequest | None = None
     catalog: tuple | None = None
     key: str | None = None
+    preview_scope: str | None = None
 
     def bind(self) -> PolicySnapshot:
         if self.bound is None:

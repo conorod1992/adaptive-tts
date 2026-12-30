@@ -81,6 +81,9 @@ async def test_repeated_override_rejection_retries_and_repairs(hass, wrapper):
     assert error["recovered_by"] == PRIMARY
     assert error["recovery"] == "Provider default"
     source.rejected.clear()
+    assert await speak(hass, entity) == b"default"
+    assert issues.async_get_issue(DOMAIN, key)
+    entity.status.retry()
     assert await speak(hass, entity) == b"soft"
     assert not issues.async_get_issue(DOMAIN, key)
 

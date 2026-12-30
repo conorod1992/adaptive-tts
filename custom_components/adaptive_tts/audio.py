@@ -14,12 +14,7 @@ from homeassistant.components.tts import (
 )
 from homeassistant.exceptions import HomeAssistantError
 
-from .policy import (
-    LONG_MESSAGE_CHARS,
-    LONG_PROVIDER_TIMEOUT,
-    LONG_TIMEOUT,
-    ResolvedRequest,
-)
+from .policy import ResolvedRequest
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -388,15 +383,6 @@ async def synthesize(
                 reason = _failure_reason(err)
                 if timer and timer.expired():
                     reason = "First audio timed out"
-                if (
-                    reason == "First audio timed out"
-                    and text._size >= LONG_MESSAGE_CHARS
-                ):
-                    reason = LONG_TIMEOUT
-                elif (
-                    reason == "Provider timed out" and text._size >= LONG_MESSAGE_CHARS
-                ):
-                    reason = LONG_PROVIDER_TIMEOUT
                 on_failure(request, reason)
                 failure = (
                     err

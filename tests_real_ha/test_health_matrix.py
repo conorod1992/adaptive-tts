@@ -35,7 +35,7 @@ async def test_long_delay_does_not_divert_short_speech(
         for i in range(2):
             assert await speak(hass, entity, str(i) * 500) == b"piper"
         assert set(entity.status.current["retry_at"]) == {"long:primary"}
-        assert not entity.status.current["primary_error"]
+        assert "long messages" in entity.status.current["primary_error"]
         assert await speak(hass, entity, "Go") == (b"soft" if night else b"default")
         before = len(calls)
         assert await speak(hass, entity, "x" * 501) == b"piper"

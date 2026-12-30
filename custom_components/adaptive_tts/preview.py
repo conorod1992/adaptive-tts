@@ -16,7 +16,7 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
 
 from .const import CACHE_POLICY_OPTION, DOMAIN
-from .policy import PreparedPolicy
+from .policy import PreparedPolicy, message_scope
 from .providers import provider_defaults, usable
 from .settings import speech_settings
 from .tts import AdaptiveTTSEntity
@@ -253,6 +253,9 @@ async def create_preview(hass: HomeAssistant, msg: dict[str, Any]) -> dict[str, 
     )
     try:
         if isinstance(engine, AdaptiveTTSEntity):
+            prepared = (stream.options or {}).get(CACHE_POLICY_OPTION)
+            if isinstance(prepared, PreparedPolicy):
+                prepared.preview_scope = message_scope(msg["message"])
             resolved = await engine.async_resolve_request_for_preflight(
                 stream.language, stream.options
             )

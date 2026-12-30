@@ -486,51 +486,69 @@ provider, including retries and previews.
 
 ### When the backup takes over
 
-After two failed primary syntheses within five minutes, Adaptive TTS tries
-a compatible backup first for three minutes. Further failed probes increase
-the wait to 6, 12 and then 15 minutes. A successful primary synthesis clears
-the delay. The same schedule applies separately to a rejected rule voice
-when the ordinary voice works. Required manual voices still take priority.
-If the preferred fallback fails, the original choice remains a last resort.
-A provider or voice on cooldown does not count as an alternative for the
-first audio timeout. Renaming the entry preserves the cooldown and the
-time the backup took over.
+After two consecutive primary failures, Adaptive TTS raises a Home Assistant
+Repair and tries a compatible backup first for three minutes. Failures still
+count if your announcements are hours apart. Each failed retry increases
+the delay to 6, 12 and finally 15 minutes. A successful primary synthesis
+clears the provider outage. Restarting Home Assistant or reloading the
+integration resets this in-memory history. Renaming the entry preserves it.
 
-Timeouts on long messages (500 characters or more) have their own retry
-delay, so two slow readings of a news bulletin do not divert a short alert.
-For live input the final length is unknown. Routing starts with the short
-message policy and a timeout is classified by the text received so far.
-The panel and **Check voice** show the short message choice.
+**Timeouts have separate retry delays.** A slow news bulletin should not
+divert a short doorbell alert. Two timeouts in the same category raise a
+provider Repair identifying that category, even if the backup speaks.
 
-If a rule repeatedly times out before audio starts, or receives an ambiguous
-refusal such as HTTP 402 or 403, a successful retry on the same provider
-can temporarily skip that rule. The panel names the affected rule. This
-alone does not raise a broken-rule Repair. Connection failures, SDK timeouts,
-explicit quota errors and authentication failures do not count against rules.
+| Input | Which retry delay applies |
+| --- | --- |
+| Complete text under 500 characters | Short messages |
+| Complete text of 500 characters or more | Long messages |
+| Live text arriving from Assist | Live replies, regardless of final length |
+
+The category is fixed before the first attempt. Home Assistant can send
+complete text to a streaming provider. It still uses the message length.
+The panel's default selection and **Check voice** show the short message
+choice. **Speech preview** uses the length of the entered text. A successful
+short preview does not clear a live or long-message timeout. To confirm
+recovery, try a fresh request in the affected category.
+
+**Rule and manual voice failures.** If the ordinary voice works on the same
+provider, two refusals of a selected voice within five minutes can temporarily
+skip that voice. This includes ambiguous refusals such as HTTP 402 or 403.
+A stalled rule can also get a delay for the affected input category. The
+panel identifies the rule or manual override. A connection error, SDK
+timeout, explicit quota error or authentication error does not count
+against a rule or override.
+
+A persistent or timed override stays saved. Repeated refusals raise an
+override Repair. With **Require the selected voice**, Adaptive TTS keeps
+trying that voice and never switches to normal speech or the backup.
+Changing, clearing or expiring the override clears its failure history.
+A next-request override is still used only once.
+
+**Retrying and confirming recovery.** If a fallback fails, a delayed choice
+remains a last resort. It does not shorten the working provider's first audio
+deadline. After fixing the problem, click **Retry now** to clear the wrapper's
+delays. This does not generate speech or clear a provider Repair. Automatic
+retries also wait for new synthesis. Cached playback never confirms recovery.
 
 The panel distinguishes **Using backup since** from **Last used backup**.
-After the delay expires or a provider comes back online, recovery remains
-unconfirmed until a primary synthesis succeeds. After replenishing credit,
-click **Retry now** and preview a new sentence. This clears all retry delays
-for the wrapper without generating speech by itself. Automatic retries also
-wait for new synthesis. Cached playback does not contact the provider.
-
+The original start time survives failed retries. When the retry delay expires,
+the panel stops claiming that the backup is active until it takes over again.
 The sensor reports `backup_since` during active failover, `last_backup_at`
 for the latest backup success and `recovery_pending` when recovery still
-needs confirmation. Use `retry_at` for timestamps and `retry_labels` for
-the corresponding provider or rule names.
+needs confirmation. Use `retry_at` and `retry_labels` for retry times and
+the corresponding provider, rule or override.
 
 ### Troubleshooting
 
 Check **Last error** in the panel immediately after a failure. **Settings →
 System → Repairs** reports a missing provider after three continuous minutes,
-which allows for startup and short outages. An empty reply, connection
-failure or first audio timeout does not flag a rule as broken. Repeated primary outages
-raise a provider warning even without a backup or rules. Check credentials, remaining credit
-and network access. Repeated voice rejections followed by a successful
-ordinary voice on the same provider raise a separate warning. Successful
-voice retries clear it. A missing required override blocks speech until
-you restore the voice, change or clear the override, or allow fallback.
+which allows for startup and short outages. Repeated primary outages raise
+a warning even without a backup or rules. Check credentials, remaining
+credit, network access and the first audio timeout. Empty audio, connection
+failures, timeouts and ambiguous refusals alone do not mark a rule as broken.
+Repeated rule rejections followed by successful ordinary speech can raise a
+separate warning. A missing required override blocks speech until you restore
+the voice, change or clear the override, or allow fallback.
 
 Invalid rules and missing persistent voices are reported separately. Use the
 rule number and name in **Configure** to find the affected rule, even when

@@ -131,12 +131,12 @@ def wyoming_provider(reply, entry, monkeypatch):
     return wyoming.WyomingTtsProvider(config_entry=entry, service=service, **kwargs)
 
 
-def elevenlabs_provider(reply):
+def elevenlabs_provider(reply, *, fail_all=False):
     client = Mock()
 
     @asynccontextmanager
     async def stream(*, text, voice_id, **kwargs):
-        if voice_id == "soft":
+        if fail_all or voice_id == "soft":
             await reply.fail()
             raise ApiError(status_code=400, body="Simulated rejection")
 
@@ -469,3 +469,45 @@ async def test_openai_requested_voice(hass, wrapper):
             assert wav.readframes(2400) == bytes(4800)
     else:
         assert (extension, data) == ("mp3", b"slow")
+
+
+@pytest.mark.parametrize("provider", ["cloud", "elevenlabs"])
+async def test_long_live_stall_uses_same_scope_for_followups(
+    hass, wrapper, monkeypatch, provider
+):
+    """Real background readers can consume a long prefix before stalling."""
+    entry, sources = wrapper
+    reply = Reply(stall=True)
+    calls = []
+
+    async def hang():
+        calls.append(1)
+        await asyncio.Event().wait()
+
+    reply.fail = hang
+    primary = (
+        cloud_provider(reply)
+        if provider == "cloud"
+        else elevenlabs_provider(reply, fail_all=True)
+    )
+    primary.hass = hass
+    sources[PRIMARY] = primary
+    hass.config_entries.async_update_entry(entry, options={CONF_BACKUP: BACKUP})
+    await hass.async_block_till_done()
+    entity = hass.data[DOMAIN][DATA_ENTITIES][entry.entry_id]
+    monkeypatch.setattr(type(entity), "first_audio_timeout", 0.15)
+
+    async def text():
+        yield "Here is an update. " + "The washing machine " * 30
+        yield "has finished."
+
+    options = {}
+    async with asyncio.timeout(6):
+        for _ in range(6):
+            result = await entity.async_stream_tts_audio(
+                TTSAudioRequest("en-US", options, text())
+            )
+            assert b"".join([part async for part in result.data_gen]) == b"piper"
+    assert len(calls) == 2
+    assert "stream:primary" in entity.status.current["retry_at"]
+    assert "live replies" in entity.status.current["primary_error"]
