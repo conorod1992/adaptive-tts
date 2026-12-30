@@ -83,7 +83,7 @@ class VoiceStatus:
         self.last_error: dict | None = None
         self.current: dict = {}
         self._subscriptions = []
-        self._issues: dict[str, str] = {}
+        self._issues: dict[str, tuple[str, str]] = {}
         self._failures: dict[str, int] = {}
         self._forget = {}
         self._retry = {}
@@ -125,11 +125,23 @@ class VoiceStatus:
                 )
             )
 
-    def stop(self, *, updating=False) -> None:
+    def stop(self, *, replacement=None) -> None:
         self._active = False
         for unsub in self._subscriptions:
             unsub()
         self._subscriptions.clear()
+        if replacement is not None:
+            # Settings edits and renames rebuild condition listeners, but
+            # only changed or deleted rules need a fresh failure history.
+            unchanged = {
+                f"rule:{route.rule_id}"
+                for route in self.entity._conditional_voice_router.routes
+                if route in replacement.routes
+            }
+            for key in list(self._failures):
+                if key.startswith("rule:") and key not in unchanged:
+                    self._forget_failure(key)
+            return
         for cancel in self._forget.values():
             cancel()
         self._forget.clear()
@@ -139,8 +151,6 @@ class VoiceStatus:
         self._wake.clear()
         self._retry.clear()
         self._backup_since = None
-        if updating:
-            return
         for cancel in self._missing.values():
             cancel()
         self._missing.clear()
@@ -149,7 +159,8 @@ class VoiceStatus:
             self._repair(key, "")
 
     def _repair(self, key: str, details: str) -> None:
-        if self._issues.get(key, "") == details:
+        state = (self.entry.title, details) if details else None
+        if self._issues.get(key) == state:
             return
         issue_id = f"{self.entry.entry_id}_{key}"
         if details:
@@ -162,7 +173,7 @@ class VoiceStatus:
                 translation_key=key,
                 translation_placeholders={"name": self.entry.title, "details": details},
             )
-            self._issues[key] = details
+            self._issues[key] = (self.entry.title, details)
         else:
             ir.async_delete_issue(self.entity.hass, DOMAIN, issue_id)
             self._issues.pop(key, None)

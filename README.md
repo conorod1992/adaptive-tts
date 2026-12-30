@@ -462,9 +462,11 @@ provider, including retries and previews.
 - If a provider fails while Assist is still writing, the retry receives
   the beginning of the reply and the rest as it arrives. Failover stops
   when the first non-empty audio chunk arrives to avoid repeating speech.
-  A later interruption can leave a partial reply. Streaming retries also
-  stop if input fails or the replay buffer exceeds 65,536 characters or
-  4,096 fragments.
+  A later interruption can leave a partial reply. Repeated provider
+  interruptions count toward failover for subsequent messages. Stopping
+  playback or losing the input text does not penalize the provider.
+  Streaming retries also stop if input fails or the replay buffer exceeds
+  65,536 characters or 4,096 fragments.
 
 ### When the backup takes over
 
@@ -474,6 +476,9 @@ the wait to 6, 12 and then 15 minutes. A successful primary synthesis clears
 the delay. The same schedule applies separately to a rejected rule voice
 when the ordinary voice works. Required manual voices still take priority.
 If the preferred fallback fails, the original choice remains a last resort.
+A provider or voice on cooldown does not count as an alternative for the
+first audio timeout. Renaming the entry preserves the cooldown and the
+time the backup took over.
 
 The panel shows when the backup took over and when another attempt is due.
 For example, after replenishing credit, click **Retry primary now** and
@@ -517,10 +522,12 @@ short-lived playback URL. Setting the same persistent voice again can reuse
 cached speech for matching requests. When Home Assistant's file cache is
 enabled, successful primary speech can survive restarts, including with a
 matching rule, a persistent override or a configured backup. One-shot and
-fallback audio stay specific to their request. A failed phrase leaves
-unrelated cached phrases intact. Renaming or moving a rule, changing a backup
-voice or matching a lower rule keeps the same primary cache entry when the
-effective provider, language and speech options stay the same.
+fallback audio stay specific to their request. Required manual voices use
+a separate cache key so they never share a normal-volume fallback with
+another request. A failed phrase leaves unrelated cached phrases intact.
+Renaming or moving a rule, changing a backup voice or matching a lower
+rule keeps the same primary cache entry when the effective provider,
+language and speech options stay the same.
 
 Adaptive TTS reports the provider's streaming capability to Assist. Providers
 that need complete text can use Home Assistant's ordinary audio cache, including

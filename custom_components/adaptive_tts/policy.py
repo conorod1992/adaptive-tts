@@ -74,6 +74,7 @@ class ResolvedRequest:
     reason: str
     rule: RoutingVoice | None = None
     override_token: str | None = None
+    deferred: bool = field(default=False, compare=False)
 
 
 @dataclass(slots=True, eq=False)
@@ -115,7 +116,11 @@ class PreparedPolicy:
             owner = self.owner()
             self.catalog = owner.cache_catalog(policy) if owner else ()
             if owner and (selected := owner.cache_request(self, policy)):
-                self.key = "adaptive-v5:" + json.dumps(
+                # Core shares in-flight results before an eventual fallback
+                # can be detached. Isolate requests that forbid that fallback.
+                strict = policy.require_voice and policy.voice_override is not None
+                prefix = "adaptive-v5-required:" if strict else "adaptive-v5:"
+                self.key = prefix + json.dumps(
                     (
                         policy.primary_key,
                         selected.language,

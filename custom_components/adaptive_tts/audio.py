@@ -274,6 +274,7 @@ async def _prepend(
     rest: AsyncGenerator[bytes],
     text: ReplayText,
     on_error: Callable[[], None],
+    on_success: Callable[[], None],
 ) -> AsyncGenerator[bytes]:
     try:
         # Enter this cleanup scope before handing the stream to Core. An
@@ -286,8 +287,11 @@ async def _prepend(
             yield chunk
         text.check_input()
     except Exception:
-        on_error()
+        if text.error is None:
+            on_error()
         raise
+    else:
+        on_success()
     finally:
         try:
             await rest.aclose()
@@ -300,6 +304,7 @@ async def synthesize(
     provider_for: Callable[[str], TextToSpeechEntity | None],
     source: AsyncGenerator[str],
     on_failure: Callable[[ResolvedRequest, str], None],
+    on_finish: Callable[[ResolvedRequest | None], None],
     first_audio_seconds: float = 15,
 ) -> tuple[ResolvedRequest, TTSAudioResponse]:
     """Prime each attempt within its provider budget, before exposing audio."""
@@ -316,8 +321,11 @@ async def synthesize(
                     raise HomeAssistantError(
                         f"Underlying TTS entity {provider_id} is unavailable"
                     )
+                # A cooling provider or rule remains a last resort for an
+                # explicit failure, never a reason to cancel working speech.
+                viable_retry = any(not c.deferred for c in choices[index:])
                 async with asyncio.timeout(
-                    first_audio_seconds if index < len(choices) else None
+                    first_audio_seconds if viable_retry else None
                 ) as timer:
                     text.begin(timer)
                     try:
@@ -349,11 +357,17 @@ async def synthesize(
                 )
                 continue
             text.commit()
+
+            def interrupted(request=request):
+                on_failure(request, "Audio stream interrupted")
+                on_finish(None)
+
             audio = _prepend(
                 first,
                 response.data_gen,
                 text,
-                lambda request=request: on_failure(request, "Audio stream interrupted"),
+                interrupted,
+                lambda request=request: on_finish(request),
             )
             await anext(audio)  # Internal sentinel, never sent to the listener.
             committed = True
@@ -361,6 +375,10 @@ async def synthesize(
         if failure:
             raise failure
         raise HomeAssistantError("No compatible TTS provider available")
+    except Exception:
+        if text.error is None:
+            on_finish(None)
+        raise
     finally:
         if not committed:
             await text.close()

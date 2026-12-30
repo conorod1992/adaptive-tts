@@ -689,7 +689,7 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
             await router.async_setup(self.hass)
             if self.retired:
                 return
-            self.status.stop(updating=True)
+            self.status.stop(replacement=router)
             self._attr_name = self._entry.title
             self._attr_device_info = device_info(self._entry)
             self.async_write_ha_state()
@@ -737,14 +737,20 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
         if self.status.cooling("primary") and any(
             c.underlying_entity_id == snapshot.backup for c in choices
         ):
-            choices.sort(key=lambda c: c.underlying_entity_id != snapshot.backup)
+            choices = [
+                replace(c, deferred=True)
+                if c.underlying_entity_id != snapshot.backup
+                else c
+                for c in choices
+            ]
+            choices.sort(key=lambda c: c.deferred)
         if (
             first.rule
             and self.status.cooling(f"rule:{first.rule.rule_id}")
             and len(choices) > 1
         ):
             choices.remove(first)
-            choices.append(first)
+            choices.append(replace(first, deferred=True))
         yield from choices
 
     def _candidates(
@@ -853,19 +859,21 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
                     reason,
                 )
 
-        actual = None
-        try:
-            actual, response = await synthesize(
-                self._attempts(
-                    snapshot, request.language, request.options, skipped_primary
-                ),
-                self._underlying_for_entity_id,
-                request.message_gen,
-                failed,
-                self.first_audio_timeout,
-            )
-        finally:
+        def finished(actual: ResolvedRequest | None) -> None:
             self.status.outcome(actual, failures, snapshot.defaults)
+            if actual is not None:
+                self.status.record(actual, failure)
+
+        actual, response = await synthesize(
+            self._attempts(
+                snapshot, request.language, request.options, skipped_primary
+            ),
+            self._underlying_for_entity_id,
+            request.message_gen,
+            failed,
+            finished,
+            self.first_audio_timeout,
+        )
         if prepared is not None:
             prepared.actual = actual
             if (
@@ -882,7 +890,6 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
                 )
             ):
                 isolate_result(self.hass, stream)
-        self.status.record(actual, failure)
         return response
 
     @override
