@@ -266,7 +266,7 @@ class VoiceStatus:
             + timedelta(minutes=5 if count < 2 or key == "persistent" else 2),
         )
 
-    def outcome(self, actual, failures):
+    def outcome(self, actual, failures, defaults):
         """Count a provider failure once per message, even after voice retries."""
         if not self._active:
             return
@@ -293,9 +293,23 @@ class VoiceStatus:
         else:
             if actual and actual.underlying_entity_id == backup:
                 self._backup_since = self._backup_since or dt_util.utcnow()
-            if errors:
-                self._primary_reason = errors[-1][1]
-                self._count("primary")
+            # A rejected caller voice or strict override tells us nothing
+            # about ordinary speech. Only count a failed default attempt or
+            # a classified provider error against the entire wrapper.
+            for attempt, reason in reversed(errors):
+                if (
+                    reason != "Speech generation failed"
+                    or attempt.reason == "Provider default"
+                    or attempt.options == defaults
+                ):
+                    self._primary_reason = reason
+                    self._count("primary")
+                    break
+            else:
+                for attempt, _ in errors:
+                    if self._failure_key(attempt) == "persistent":
+                        self._count("persistent")
+                        break
         self.refresh()
 
     def record(self, request: ResolvedRequest, error: dict | None = None) -> None:

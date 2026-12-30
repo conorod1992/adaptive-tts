@@ -439,7 +439,9 @@ provider, including retries and previews.
 - A broken condition or removed rule voice is skipped. Healthy rules still
   work. The original settings remain available for editing.
 - If a rule or manual voice passes validation but fails before audio starts,
-  Adaptive TTS normally retries with ordinary pipeline settings. An unused
+  Adaptive TTS normally retries with ordinary pipeline settings. If a rule
+  and the caller both request the same rejected voice, it can also try the
+  provider default while keeping other caller options. An unused
   pending override expires at its deadline. A claimed one is spent even if
   synthesis fails. A persistent override stays saved.
 - **Require the selected voice** applies to manual overrides, including the

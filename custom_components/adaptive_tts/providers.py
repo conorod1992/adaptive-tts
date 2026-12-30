@@ -160,6 +160,27 @@ def primary_requests(
         if key != CACHE_POLICY_OPTION and key not in PREFERRED_OUTPUT_OPTIONS
     }
     normal = {**snapshot.defaults, **supplied}
+
+    def ordinary(previous: ResolvedRequest | None = None):
+        """Keep caller options, but never retry an identical rejected voice."""
+        reason = "Requested voice" if supplied.get("voice") else "Provider default"
+        if not previous or previous.language != language or previous.options != normal:
+            yield ResolvedRequest(provider_id, language, normal, reason)
+        # When both selected the same voice, removing just the rule's style
+        # or speed may still leave the caller requesting a rejected voice.
+        if (
+            previous
+            and previous.language == language
+            and supplied.get("voice")
+            and supplied["voice"] == previous.options.get("voice")
+            and supplied["voice"] != snapshot.defaults.get("voice")
+        ):
+            fallback = {
+                **snapshot.defaults,
+                **{k: v for k, v in supplied.items() if k != "voice"},
+            }
+            yield ResolvedRequest(provider_id, language, fallback, "Provider default")
+
     if override := snapshot.voice_override:
         locale = override.language or language
         try:
@@ -169,7 +190,7 @@ def primary_requests(
                 raise
             # A removed persistent voice remains stored and resumes if restored.
         else:
-            yield ResolvedRequest(
+            selected = ResolvedRequest(
                 provider_id,
                 locale,
                 {**normal, "voice": override.voice},
@@ -180,22 +201,14 @@ def primary_requests(
                 else "Persistent override",
                 override_token=override.token,
             )
+            yield selected
             # A rejected manual voice may fall back to ordinary pipeline
             # settings, without unexpectedly selecting another automatic rule.
             if snapshot.require_voice or language not in provider.supported_languages:
                 return
-            reason = "Requested voice" if supplied.get("voice") else "Provider default"
-            if locale == language and normal.get("voice") == override.voice:
-                # The pipeline may itself have requested the rejected voice.
-                # Keep its other options, but avoid repeating the same request.
-                normal.pop("voice")
-                if default := snapshot.defaults.get("voice"):
-                    if default == override.voice:
-                        return
-                    normal["voice"] = default
-                reason = "Provider default"
-            yield ResolvedRequest(provider_id, language, normal, reason)
+            yield from ordinary(selected)
             return
+    selected = None
     for route in snapshot.routes:
         if not route.applies(language, bool(supplied.get("voice"))):
             continue
@@ -204,16 +217,16 @@ def primary_requests(
             routed = route_options(provider, provider_id, route, locale)
         except HomeAssistantError:
             continue
-        yield ResolvedRequest(
+        selected = ResolvedRequest(
             provider_id, locale, {**normal, **routed}, "Routing rule", route
         )
+        yield selected
         break
     if language not in provider.supported_languages:
         raise HomeAssistantError(
             f"Language '{language}' is not supported by {provider_id}"
         )
-    reason = "Requested voice" if supplied.get("voice") else "Provider default"
-    yield ResolvedRequest(provider_id, language, normal, reason)
+    yield from ordinary(selected)
 
 
 def _locale_key(locale: str) -> str:

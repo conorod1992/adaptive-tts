@@ -604,10 +604,19 @@ async def test_backoff_recovery_and_retry(hass, wrapper, freezer, hass_ws_client
     assert not issues.async_get_issue(DOMAIN, key)
 
 
-async def test_failing_provider_without_backup_still_speaks_on_recovery(hass, wrapper):
+@pytest.mark.parametrize("default_rule", [True, False])
+async def test_failing_provider_without_backup_still_speaks_on_recovery(
+    hass, wrapper, default_rule
+):
     entry, sources = wrapper
     entity = get(hass, entry)
     source = sources[PRIMARY]
+    if default_rule:
+        hass.states.async_set("input_boolean.night", "on")
+        entity = await configure(
+            hass, entry, **{CONF_ROUTING_RULES: [rule(voice="default")]}
+        )
+        assert entity.resolve_request("en-US", {}).rule
     source.rejected.add("default")
     key = f"{entry.entry_id}_provider_failed"
     for _ in range(2):
@@ -698,3 +707,60 @@ async def test_no_deadline_without_a_distinct_alternative(
     assert await speak(hass, entity) == (b"soft" if case == "strict" else b"default")
     assert len(source.calls) == 1
     assert not backup.calls
+
+
+@pytest.mark.parametrize("styled", [True, False])
+async def test_matching_rule_and_caller_voice_retry_default(hass, wrapper, styled):
+    """The ordinary pipeline may request the same rejected voice as a rule."""
+    entry, sources = wrapper
+    entity = get(hass, entry)
+    hass.states.async_set("input_boolean.night", "on")
+    source = sources[PRIMARY]
+    if styled:
+        entity = await configure(
+            hass, entry, **{CONF_ROUTING_RULES: [rule(style="soft")]}
+        )
+    source.rejected.add("soft")
+    assert (
+        await speak(hass, entity, options={"voice": "soft", "speed": 0.9}) == b"default"
+    )
+    assert [opts for _, _, opts in source.calls] == [
+        *([{"voice": "soft", "speed": 0.9, "style": "soft"}] if styled else []),
+        {"voice": "soft", "speed": 0.9},
+        {"voice": "default", "speed": 0.9},
+    ]
+
+
+@pytest.mark.parametrize("required", [True, False])
+async def test_one_rejected_voice_does_not_disable_primary(hass, wrapper, required):
+    """A bad automation or required override should not divert other requests."""
+    entry, sources = wrapper
+    entity = await configure(
+        hass,
+        entry,
+        **{
+            CONF_BACKUP: BACKUP,
+            CONF_SPEECH_SETTINGS: {"override_failure": "require_voice"},
+        },
+    )
+    sources[PRIMARY].rejected.add("soft")
+    if required:
+        await set_voice(hass, entity, "until_changed")
+    for _ in range(2):
+        if required:
+            with pytest.raises(HomeAssistantError):
+                await entity.async_get_tts_audio("Quiet", "en-US", {})
+        else:
+            assert await entity.async_get_tts_audio(
+                "Test", "en-US", {"voice": "soft"}
+            ) == ("mp3", b"piper")
+    if required:
+        assert not sources[BACKUP].calls
+        assert ir.async_get(hass).async_get_issue(
+            DOMAIN, f"{entry.entry_id}_override_failed"
+        )
+        await entity.async_clear_voice_override()
+    assert await speak(hass, entity, "Unrelated announcement") == b"default"
+    assert not ir.async_get(hass).async_get_issue(
+        DOMAIN, f"{entry.entry_id}_provider_failed"
+    )

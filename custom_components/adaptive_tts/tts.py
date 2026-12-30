@@ -865,7 +865,7 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
                 self.first_audio_timeout,
             )
         finally:
-            self.status.outcome(actual, failures)
+            self.status.outcome(actual, failures, snapshot.defaults)
         if prepared is not None:
             prepared.actual = actual
             if (
