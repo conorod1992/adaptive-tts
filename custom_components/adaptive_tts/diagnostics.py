@@ -78,6 +78,8 @@ async def async_get_config_entry_diagnostics(
             "last_error": status.get("last_error"),
             "backup_since": status.get("backup_since"),
             "retry_at": status.get("retry_at"),
+            "last_backup_at": status.get("last_backup_at"),
+            "recovery_pending": status.get("recovery_pending"),
             "primary_error": status.get("primary_error"),
         },
         "adaptive_tts_version": VERSION,

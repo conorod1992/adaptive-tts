@@ -579,15 +579,19 @@ async def test_backoff_recovery_and_retry(hass, wrapper, freezer, hass_ws_client
     key = f"{entry.entry_id}_provider_failed"
     assert await speak(hass, entity, "1") == b"piper"
     assert not issues.async_get_issue(DOMAIN, key)
+    assert entity.status.current["last_backup_at"]
+    assert not entity.status.current["backup_since"]
+    assert await speak(hass, entity, "2") == b"piper"
     since = entity.status.current["backup_since"]
     assert since
-    assert await speak(hass, entity, "2") == b"piper"
     assert issues.async_get_issue(DOMAIN, key)
     assert await speak(hass, entity, "3") == b"piper"
     assert entity.status.current["backup_since"] == since
     assert len(source.calls) == 2
     await advance(hass, freezer, 181)
     assert not entity.status.cooling("primary")
+    assert not entity.status.current["backup_since"]
+    assert entity.status.current["recovery_pending"]
     assert await speak(hass, entity, "4") == b"piper"
     assert len(source.calls) == 3
     await advance(hass, freezer, 181)

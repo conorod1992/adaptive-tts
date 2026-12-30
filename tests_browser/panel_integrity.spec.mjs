@@ -504,6 +504,23 @@ test("status updates without a sensor, expires and unsubscribes on entity switch
   await expect(page.locator("#last-error")).toContainText("First audio timed out");
   await expect(page.locator("#last-error")).toContainText("Recovered with tts.local");
   await expect(page.locator("#pending")).toContainText("Until");
+  await page.evaluate(() =>
+    window.listeners[0].receive({
+      reason: "Provider default",
+      last_backup_at: "2026-01-01T10:00:00Z",
+      recovery_pending: true,
+      retry_at: { "short:rule:night": "2026-01-01T10:03:00Z" },
+      retry_labels: { "short:rule:night": "Night (short messages)" },
+    }),
+  );
+  await expect(page.locator("#failover")).toContainText(
+    "Night (short messages)",
+  );
+  await expect(page.locator("#failover")).toContainText("Last used backup");
+  await expect(page.locator("#failover")).not.toContainText(
+    "Using backup since",
+  );
+  await expect(page.locator("#retry-primary")).toHaveText("Retry now");
   await page.locator("#routing-engine").selectOption("tts.bedroom");
   await expect(page.locator(".rule-name")).toHaveValue("Bedroom");
   expect(

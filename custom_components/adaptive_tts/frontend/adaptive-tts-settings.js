@@ -13,7 +13,7 @@ export const settingsFields = `
   <div class="settings">
     <label class="field">First audio timeout (seconds)
       <input id="audio-timeout" type="number" min="1" max="120" required>
-      <span class="help">Applies only when another voice or provider can take over. Streaming providers get timed from the first sentence while Assist continues writing.</span>
+      <span class="help">Applies only when another voice or provider can take over. The timer pauses for needed input. Non-streaming rule voices get four times this limit when only the same provider can retry.</span>
     </label>
     <label class="field">If a manual override fails
       <select id="override-failure">

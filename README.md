@@ -37,6 +37,11 @@ overrides. Review these settings before your next announcement.
   The active voice sensor now shows the name when available. For automations
   comparing IDs, use `state_attr('sensor.bedroom_active_voice', 'voice')`.
   The `adaptive_tts.set_voice_override` action still takes raw voice IDs.
+- **OpenAI voices.** If your Home Assistant OpenAI integration uses Realtime,
+  recheck voice and speed settings when moving from the older Speech API.
+  The Realtime implementation tested here omits Fable, Nova and Onyx and
+  limits speed to 1.5. Pick an available voice such as Alloy in your rules,
+  overrides and automations. Adaptive TTS uses the installed integration.
 - **Devices and areas.** Each entry groups its speech entity, active voice
   sensor and voice dropdown on one device. The device starts in the speech
   entity's existing area. Check the area on the device if you use area targets.
@@ -424,8 +429,19 @@ provider, including retries and previews.
    Choose 1 to 120 seconds. The default is 15. This limit only applies if
    another distinct voice or compatible provider can take over. Adaptive TTS
    imposes no deadline on the only or final attempt. Provider and Home
-   Assistant timeouts still apply. The timer pauses while a non-streaming provider waits for text. For streaming input, once a sentence
-   ends, the timer continues while Assist writes the rest.
+   Assistant timeouts still apply.
+
+   The timer pauses while a batch provider waits for the full text. If
+   a non-streaming rule voice can only retry on the same provider, it gets
+   four times the limit (60 seconds by default) before the ordinary voice
+   takes over. A slow night voice gets more time, but a stalled voice can
+   still fall back. Use a required manual override for quiet-only speech.
+
+   Cloud, ElevenLabs and OpenAI Realtime can wait for more text after a
+   full stop. A pause while Assist runs a tool there does not use up the
+   budget. Once the sentence splitter releases text, the timer runs even
+   while Assist keeps writing. Wyoming can start on the first nonblank
+   chunk. Other streaming integrations get time to wait for input.
 5. Use [Speech preview](#speech-preview-and-caching) to try Piper directly.
    This checks the voice and language. To test automatic recovery in a test
    setup, make the primary unavailable, preview a new sentence through
@@ -480,20 +496,37 @@ A provider or voice on cooldown does not count as an alternative for the
 first audio timeout. Renaming the entry preserves the cooldown and the
 time the backup took over.
 
-The panel shows when the backup took over and when another attempt is due.
-For example, after replenishing credit, click **Retry primary now** and
-preview a new sentence. This clears the delays for that wrapper without
-speaking by itself. Automatic retries also wait for new synthesis. Cached
-playback does not contact the provider. The sensor reports `backup_since`
-and a `retry_at` map with timestamps for the primary or affected rules.
+Timeouts on long messages (500 characters or more) have their own retry
+delay, so two slow readings of a news bulletin do not divert a short alert.
+For live input the final length is unknown. Routing starts with the short
+message policy and a timeout is classified by the text received so far.
+The panel and **Check voice** show the short message choice.
+
+If a rule repeatedly times out before audio starts, or receives an ambiguous
+refusal such as HTTP 402 or 403, a successful retry on the same provider
+can temporarily skip that rule. The panel names the affected rule. This
+alone does not raise a broken-rule Repair. Connection failures, SDK timeouts,
+explicit quota errors and authentication failures do not count against rules.
+
+The panel distinguishes **Using backup since** from **Last used backup**.
+After the delay expires or a provider comes back online, recovery remains
+unconfirmed until a primary synthesis succeeds. After replenishing credit,
+click **Retry now** and preview a new sentence. This clears all retry delays
+for the wrapper without generating speech by itself. Automatic retries also
+wait for new synthesis. Cached playback does not contact the provider.
+
+The sensor reports `backup_since` during active failover, `last_backup_at`
+for the latest backup success and `recovery_pending` when recovery still
+needs confirmation. Use `retry_at` for timestamps and `retry_labels` for
+the corresponding provider or rule names.
 
 ### Troubleshooting
 
 Check **Last error** in the panel immediately after a failure. **Settings →
 System → Repairs** reports a missing provider after three continuous minutes,
 which allows for startup and short outages. An empty reply, connection
-failure or first audio timeout does not flag a rule as broken. Repeated primary failures raise a provider
-warning even without a backup or rules. Check credentials, remaining credit
+failure or first audio timeout does not flag a rule as broken. Repeated primary outages
+raise a provider warning even without a backup or rules. Check credentials, remaining credit
 and network access. Repeated voice rejections followed by a successful
 ordinary voice on the same provider raise a separate warning. Successful
 voice retries clear it. A missing required override blocks speech until
@@ -570,8 +603,10 @@ conditions and authenticated WebSocket API. The speech tests use deterministic
 providers, including an Assist turn that sets its own voice and a multi-player
 announcement. Tests also exercise Home Assistant's Cloud, Wyoming and
 ElevenLabs implementations with simulated transport failures and timeouts
-while more reply text is arriving. OpenAI tests cover SDK connection errors,
-timeouts and slow successful audio. ElevenLabs tests include exhausted credit,
+while more reply text is arriving. Tests run the installed OpenAI implementation
+(Speech or Realtime) with simulated SDK connection errors, timeouts, delayed
+audio, requested voices and full reply recovery. They check MP3 passthrough
+or the WAV stream before Home Assistant converts it. ElevenLabs tests include exhausted credit,
 access errors and rate limits. The cache tests reload the integration and rebuild
 Home Assistant's cache indexes from disk. For hardware verification,
 try a normal and overridden sentence

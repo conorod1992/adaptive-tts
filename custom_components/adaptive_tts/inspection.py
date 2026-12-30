@@ -149,7 +149,7 @@ def _explain_rules(entity, policy, language, requested_voice, selected):
             reason = "An explicit voice was requested"
         elif selected.rule == route:
             reason = "Selected"
-        elif entity.status.cooling(f"rule:{route.rule_id}"):
+        elif entity.status.bypass(f"rule:{route.rule_id}"):
             reason = "Temporarily skipped after repeated voice failures"
         elif selected.rule and position > selected.rule.position:
             reason = "A higher priority rule matched"

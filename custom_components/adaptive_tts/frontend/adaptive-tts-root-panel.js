@@ -314,7 +314,7 @@ class AdaptiveTtsRootPanel extends HTMLElement {
             <div id="last" class="help"></div>
             <p class="help" id="last-error"></p>
             <p class="help" id="failover"></p>
-            <button type="button" class="secondary" id="retry-primary" hidden>Retry primary now</button>
+            <button type="button" class="secondary" id="retry-primary" hidden>Retry now</button>
             <p id="issues" role="status"></p>
             ${simulatorFields}
             <details id="providers">
@@ -373,7 +373,7 @@ class AdaptiveTtsRootPanel extends HTMLElement {
       const entity_id = this._entityId;
       try {
         await this._hass.callWS({ type: "adaptive_tts/retry_primary", entity_id });
-        if (entity_id === this._entityId) this._setStatus("The next synthesis will retry the primary.");
+        if (entity_id === this._entityId) this._setStatus("Retry delays cleared. The next synthesis will use normal routing.");
       } catch {
         if (entity_id === this._entityId) this._setStatus("Could not reset retries.", true);
       }
@@ -639,10 +639,13 @@ class AdaptiveTtsRootPanel extends HTMLElement {
     const retries = Object.entries(status.retry_at || {});
     this._el("failover").textContent = [
       status.backup_since && "Using backup since " + new Date(status.backup_since).toLocaleString(),
+      !status.backup_since && status.last_backup_at &&
+        "Last used backup " + new Date(status.last_backup_at).toLocaleString(),
+      status.recovery_pending && "Primary recovery unconfirmed",
       status.primary_error,
       ...retries.map(
         ([key, time]) =>
-          (key === "primary" ? "Primary" : "Rule voice") +
+          (status.retry_labels?.[key] || (key === "primary" ? "Primary" : "Rule voice")) +
           " will retry on demand after " +
           new Date(time).toLocaleTimeString(),
       ),

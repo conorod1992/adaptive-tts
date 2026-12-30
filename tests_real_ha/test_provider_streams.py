@@ -235,12 +235,13 @@ async def test_real_background_reader_failure(
     ("fault", "reason"),
     [
         ("credits", "Provider quota exhausted"),
-        ("access", "Provider access denied"),
+        ("access", "Provider refused request"),
+        ("payment", "Provider refused request"),
         ("limit", "Provider rate limit reached"),
         ("network", "Provider connection failed"),
-        ("timeout", "First audio timed out"),
+        ("timeout", "Provider timed out"),
         ("openai", "Provider connection failed"),
-        ("openai_timeout", "First audio timed out"),
+        ("openai_timeout", "Provider timed out"),
         ("openai_slow", None),
     ],
 )
@@ -260,7 +261,12 @@ async def test_real_sdk_failures_and_slow_last_attempt(
             if fault == "timeout":
                 raise httpx.ReadTimeout("private")
             raise ApiError(
-                status_code={"credits": 401, "access": 403, "limit": 429}[fault],
+                status_code={
+                    "credits": 401,
+                    "access": 403,
+                    "payment": 402,
+                    "limit": 429,
+                }[fault],
                 body={
                     "detail": {
                         "status": "quota_exceeded" if fault == "credits" else "private"
@@ -305,9 +311,11 @@ async def test_real_sdk_failures_and_slow_last_attempt(
         assert entity.status.last_error["reason"] == reason
         assert not entity.status.current["rule_errors"]
         assert "private" not in str(entity.status.current)
+    if not fault.startswith("openai"):
+        assert entity.status.bypass("rule:night") == (fault in ("payment", "access"))
 
 
-def openai_provider(fault=None, reply=None):
+def openai_provider(fault=None, reply=None, voices=None):
     """Use Core's actual constructor and synthesis, replacing only SDK transports."""
     client = Mock()
     entry = MockConfigEntry(domain="openai_conversation")
@@ -335,7 +343,8 @@ def openai_provider(fault=None, reply=None):
 
     @asynccontextmanager
     async def create(**kwargs):
-        assert kwargs["voice"] in ("alloy", "marin", "cedar")
+        if voices is not None:
+            voices.append(kwargs["voice"])
         await transport()
 
         async def parts():
@@ -348,6 +357,9 @@ def openai_provider(fault=None, reply=None):
         connection = AsyncMock()
 
         async def events():
+            if voices is not None:
+                session = connection.session.update.await_args.kwargs["session"]
+                voices.append(session["audio"]["output"]["voice"])
             await transport()
             yield SimpleNamespace(
                 type="response.output_audio.delta",
@@ -434,3 +446,26 @@ async def test_healthy_provider_waits_for_assist(
     assert not sources[BACKUP].calls
     assert entity.status.last["provider"] == PRIMARY
     assert entity.status.last_error is None
+
+
+async def test_openai_requested_voice(hass, wrapper):
+    """Check the voice sent to either the Speech or Realtime SDK boundary."""
+    entry, sources = wrapper
+    voices = []
+    provider = openai_provider(voices=voices)
+    provider.hass = hass
+    sources[PRIMARY] = provider
+    hass.config_entries.async_update_entry(entry, options={CONF_ROUTING_RULES: []})
+    await hass.async_block_till_done()
+    entity = hass.data[DOMAIN][DATA_ENTITIES][entry.entry_id]
+    extension, data = await entity.async_get_tts_audio(
+        "Hello.", "en-US", {"voice": "echo"}
+    )
+    assert voices == ["echo"]
+    if provider.async_supports_streaming_input():
+        with wave.open(io.BytesIO(data)) as wav:
+            assert extension == "wav"
+            assert wav.getframerate() == 24000
+            assert wav.readframes(2400) == bytes(4800)
+    else:
+        assert (extension, data) == ("mp3", b"slow")

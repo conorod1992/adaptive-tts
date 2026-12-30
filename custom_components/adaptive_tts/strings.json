@@ -56,7 +56,7 @@
     },
     "provider_failed": {
       "title": "Repeated speech provider failures for {name}",
-      "description": "{details}. Check the primary provider’s connection, credentials and remaining credit. If a delay is active, choose Retry primary now in Adaptive TTS after fixing the problem."
+      "description": "{details}. Check the primary provider’s connection, credentials and remaining credit. If a delay is active, choose Retry now in Adaptive TTS after fixing the problem."
     },
     "blocked_override": {
       "title": "Voice override is blocking speech for {name}",

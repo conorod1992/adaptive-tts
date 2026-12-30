@@ -43,7 +43,13 @@ from .const import (
     SCOPE_PERSISTENT,
 )
 from .helpers import device_info, entry_config, get_tts_entity
-from .policy import PolicySnapshot, PreparedPolicy, ResolvedRequest, VoiceOverride
+from .policy import (
+    LONG_MESSAGE_CHARS,
+    PolicySnapshot,
+    PreparedPolicy,
+    ResolvedRequest,
+    VoiceOverride,
+)
 from .providers import (
     PREFERRED_OUTPUT_OPTIONS,
     backup_request,
@@ -710,7 +716,9 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
         self.status.stop()
         self._conditional_voice_router.async_unload()
 
-    def _attempts(self, snapshot, language, options, on_unavailable=None):
+    def _attempts(
+        self, snapshot, language, options, on_unavailable=None, *, long_message=False
+    ):
         """Only skip a failing choice when another valid attempt exists."""
         choices = []
         try:
@@ -734,7 +742,7 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
         if not choices:
             return
         first = choices[0]
-        if self.status.cooling("primary") and any(
+        if self.status.bypass("primary", long_message) and any(
             c.underlying_entity_id == snapshot.backup for c in choices
         ):
             choices = [
@@ -746,7 +754,7 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
             choices.sort(key=lambda c: c.deferred)
         if (
             first.rule
-            and self.status.cooling(f"rule:{first.rule.rule_id}")
+            and self.status.bypass(f"rule:{first.rule.rule_id}", long_message)
             and len(choices) > 1
         ):
             choices.remove(first)
@@ -816,7 +824,9 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
     ) -> ResolvedRequest:
         return self.resolve_request(language, options)
 
-    async def _synthesize(self, request: TTSAudioRequest) -> TTSAudioResponse:
+    async def _synthesize(
+        self, request: TTSAudioRequest, *, long_message=False
+    ) -> TTSAudioResponse:
         snapshot = self._snapshot(request.options)
         prepared = (request.options or {}).get(CACHE_POLICY_OPTION)
         stream = in_flight_result(self.hass, prepared)
@@ -860,13 +870,17 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
                 )
 
         def finished(actual: ResolvedRequest | None) -> None:
-            self.status.outcome(actual, failures, snapshot.defaults)
+            self.status.outcome(actual, failures, snapshot.defaults, long_message)
             if actual is not None:
-                self.status.record(actual, failure)
+                self.status.record(actual, failure, long_message)
 
         actual, response = await synthesize(
             self._attempts(
-                snapshot, request.language, request.options, skipped_primary
+                snapshot,
+                request.language,
+                request.options,
+                skipped_primary,
+                long_message=long_message,
             ),
             self._underlying_for_entity_id,
             request.message_gen,
@@ -899,7 +913,10 @@ class AdaptiveTTSEntity(TextToSpeechEntity):
         async def text():
             yield message
 
-        response = await self._synthesize(TTSAudioRequest(language, options, text()))
+        response = await self._synthesize(
+            TTSAudioRequest(language, options, text()),
+            long_message=len(message) >= LONG_MESSAGE_CHARS,
+        )
         return response.extension, b"".join([part async for part in response.data_gen])
 
     @override

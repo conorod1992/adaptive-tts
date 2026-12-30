@@ -14,7 +14,12 @@ from homeassistant.components.tts import (
 )
 from homeassistant.exceptions import HomeAssistantError
 
-from .policy import LONG_MESSAGE_CHARS, LONG_TIMEOUT, ResolvedRequest
+from .policy import (
+    LONG_MESSAGE_CHARS,
+    LONG_PROVIDER_TIMEOUT,
+    LONG_TIMEOUT,
+    ResolvedRequest,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -25,6 +30,7 @@ class EmptyAudio(HomeAssistantError):
 
 def _failure_reason(error: BaseException) -> str:
     """Classify wrapped transport errors without exposing exception content."""
+    fallback = "Speech generation failed"
     seen = set()
     while error is not None and id(error) not in seen:
         seen.add(id(error))
@@ -36,11 +42,10 @@ def _failure_reason(error: BaseException) -> str:
             "APITimeoutError",
             "TimeoutException",
         }:
-            return "First audio timed out"
+            return "Provider timed out"
         if isinstance(error, (ConnectionError, ClientConnectionError)) or names & {
             "APIConnectionError",
             "TransportError",
-            "VoiceReturnError",
         }:
             return "Provider connection failed"
         status = getattr(error, "status_code", None) or getattr(error, "status", None)
@@ -51,20 +56,26 @@ def _failure_reason(error: BaseException) -> str:
             if isinstance(detail, dict)
             else None
         )
-        if status == 402 or code in (
+        if code in (
             "quota_exceeded",
             "insufficient_quota",
             "billing_hard_limit_reached",
         ):
             return "Provider quota exhausted"
-        if status in (401, 403):
+        if code in ("invalid_api_key", "invalid_authentication"):
+            return "Provider access denied"
+        if status in (402, 403):
+            return "Provider refused request"
+        if "VoiceReturnError" in names:
+            fallback = "Cloud speech request failed"
+        if status == 401:
             return "Provider access denied"
         if status == 429:
             return "Provider rate limit reached"
         if isinstance(status, int) and status >= 500:
             return "Provider service error"
         error = error.__cause__ or error.__context__
-    return "Speech generation failed"
+    return fallback
 
 
 class ReplayText:
@@ -332,6 +343,7 @@ async def synthesize(
         choices = list(attempts)
         for index, request in enumerate(choices, 1):
             provider_id = request.underlying_entity_id
+            timer = None
             try:
                 provider = provider_for(provider_id)
                 if provider is None or not provider.available:
@@ -374,11 +386,17 @@ async def synthesize(
                         f"Interrupted TTS input: {text.error}"
                     ) from text.error
                 reason = _failure_reason(err)
+                if timer and timer.expired():
+                    reason = "First audio timed out"
                 if (
                     reason == "First audio timed out"
                     and text._size >= LONG_MESSAGE_CHARS
                 ):
                     reason = LONG_TIMEOUT
+                elif (
+                    reason == "Provider timed out" and text._size >= LONG_MESSAGE_CHARS
+                ):
+                    reason = LONG_PROVIDER_TIMEOUT
                 on_failure(request, reason)
                 failure = (
                     err
