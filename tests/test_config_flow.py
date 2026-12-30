@@ -129,6 +129,7 @@ async def test_options_flow_updates_only_provider(hass) -> None:
     entry = MockConfigEntry(
         domain=DOMAIN,
         version=2,
+        minor_version=2,
         title="Bedroom TTS",
         options=existing,
         data={
@@ -159,6 +160,7 @@ async def test_options_flow_updates_only_provider(hass) -> None:
         ),
     ):
         result = await hass.config_entries.options.async_init(entry.entry_id)
+        assert result["type"] is data_entry_flow.FlowResultType.FORM, result
         result = await hass.config_entries.options.async_configure(
             result["flow_id"], {CONF_UNDERLYING_TTS_ENTITY: "tts.new"}
         )
