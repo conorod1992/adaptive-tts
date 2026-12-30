@@ -59,19 +59,29 @@ export class VoiceSimulator {
   }
 
   load(entity, meta) {
-    this.clear();
     this.entity = entity;
     this.el("sim-requested").value = "";
     this.el("sim-voice").value = "";
     this.el("sim-override").value = "current";
     this.el("sim-custom").hidden = true;
+    this.refreshLanguages(meta, false);
+  }
+
+  refreshLanguages(meta, preserve = true) {
+    this.clear();
+    const languages = meta.supported_languages || [];
     for (const id of ["sim-language", "sim-override-language"]) {
       const field = this.el(id);
+      const selected = field.value;
       field.replaceChildren();
-      for (const code of meta.supported_languages || []) field.append(new Option(this.label(code), code));
-      if (meta.default_language) field.value = meta.default_language;
+      for (const code of languages) field.append(new Option(this.label(code), code));
+      if (preserve && languages.includes(selected)) field.value = selected;
+      else if (languages.includes(meta.default_language)) field.value = meta.default_language;
     }
-    if (this.el("simulator").open) void this.suggest(false);
+    if (this.el("simulator").open) {
+      void this.suggest(false);
+      if (this.custom) void this.suggest(true);
+    }
   }
 
   async suggest(custom) {

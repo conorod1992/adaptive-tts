@@ -41,6 +41,14 @@ async function open(page, options = {}) {
           ],
       status: { reason: "Routing rule", rule: "Evening", voice: "soft", language: "en-US" },
     }));
+    if (settings.cold) {
+      engines[1].backup_entity_id = "tts.local";
+      for (const engine of engines) {
+        engine.supported_languages = [];
+        engine.supported_options = [];
+        engine.default_language = "";
+      }
+    }
     window.server = JSON.parse(sessionStorage.getItem("saved") || "null") || {
       "tts.kitchen": settings.empty ? [] : [rule],
       "tts.bedroom": [{ ...rule, name: "Bedroom", id: "bedroom" }],
@@ -50,7 +58,16 @@ async function open(page, options = {}) {
     window.listeners = [];
     window.recover = () => {
       settings.offline = false;
-      for (const engine of engines) engine.available = engine.primary_available = true;
+      for (const [index, engine] of engines.entries()) {
+        if (settings.cold)
+          engines[index] = {
+            ...engine,
+            supported_options: ["voice", "speed", "style"],
+            default_language: "en-US",
+            supported_languages: ["en-US", "de-DE"],
+          };
+        engines[index].available = engines[index].primary_available = true;
+      }
       panel.hass = { ...panel._hass, states: { "tts.source": { state: "idle" } } };
     };
     const panel = document.getElementById("panel");
@@ -70,7 +87,8 @@ async function open(page, options = {}) {
       callWS: async (request) => {
         const { type, entity_id, engine_id } = request;
         window.calls.push(structuredClone(request));
-        if (type === "adaptive_tts/info") return { engines: settings.none ? [] : engines, pipelines: [] };
+        if (type === "adaptive_tts/info")
+          return { engines: settings.none ? [] : structuredClone(engines), pipelines: [] };
         if (type === "adaptive_tts/routing_get") {
           if (entity_id === "tts.bedroom" && settings.holdSwitch)
             await new Promise((resolve) => (window.releaseSwitch = resolve));
@@ -416,6 +434,33 @@ test("settings save twice, track backup languages and preserve the prior provide
   expect(saves[1].base_settings).toEqual(saves[0].settings);
   expect(saves[1].settings.backup_voices).toEqual({ "de-DE": "normal" });
 });
+
+for (const dirty of [false, true]) {
+  test(
+    "cold start restores language choices " + (dirty ? "with a draft" : "without a draft"),
+    async ({ page }) => {
+      await open(page, { cold: true, offline: true });
+      await page.locator("#providers summary").click();
+      await expect(page.locator("#backup-language option")).toHaveCount(0);
+      if (dirty) await page.locator(".rule-name").fill("Unsaved");
+      await page.evaluate(() => window.recover());
+      await expect(page.locator("select.rule-voice")).toHaveValue("soft");
+      await expect.soft(page.locator("#backup-language option")).toHaveCount(2, { timeout: 1500 });
+      await expect.soft(page.locator("#sim-language option")).toHaveCount(2, { timeout: 1500 });
+      await expect
+        .soft(page.locator('.rule-language option[value="de-DE"]'))
+        .toHaveCount(1, { timeout: 1500 });
+      await expect(page.locator(".rule .speed")).toBeVisible();
+      await expect(page.locator(".rule .style")).toBeVisible();
+      await expect(page.locator("#backup-voice")).toBeVisible();
+      if (dirty) {
+        await expect(page.locator(".rule-name")).toHaveValue("Unsaved");
+        await save(page);
+        expect(await page.evaluate(() => window.server["tts.kitchen"][0].name)).toBe("Unsaved");
+      }
+    },
+  );
+}
 
 test("voice recovery replaces only the manual field and preserves unsaved edits", async ({ page }) => {
   await open(page, { offline: true });

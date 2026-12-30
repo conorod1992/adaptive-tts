@@ -531,17 +531,31 @@ class AdaptiveTtsRootPanel extends HTMLElement {
     const id = this._loadId;
     const ticket = (this._metadataTicket = Symbol());
     try {
-      const info = await this._hass.callWS({ type: "adaptive_tts/engine", engine_id: this._entityId });
+      // The initial provider list may predate the backup's first connection.
+      const backupId = availabilityChanged && this._el("backup").value;
+      const [info, backup] = await Promise.all([
+        this._hass.callWS({ type: "adaptive_tts/engine", engine_id: this._entityId }),
+        backupId
+          ? this._hass.callWS({ type: "adaptive_tts/engine", engine_id: backupId }).catch(() => null)
+          : null,
+      ]);
       if (id !== this._loadId || ticket !== this._metadataTicket) return;
       if (this._draftProviderConflict(info)) {
         this._setStatus("Providers changed elsewhere. Review your edits before reloading.", true);
         return;
+      }
+      if (backupId && backup?.engine_id === backupId) {
+        const engines = this._info.engines;
+        const index = engines.findIndex((item) => item.engine_id === backupId);
+        if (index < 0) engines.push(backup);
+        else engines[index] = backup;
       }
       this._engineMetadata = info;
       this._available = this._availability();
       this._renderStatus(info.status);
       if (availabilityChanged) this._el("tools").firstElementChild?.refreshProvider?.();
       this._voices.clear();
+      if (availabilityChanged) this._simulator.refreshLanguages(info);
       if (!this._dirty && !this._saving) {
         this._renderProviders();
         this._renderRules();
@@ -549,7 +563,9 @@ class AdaptiveTtsRootPanel extends HTMLElement {
         // Keep the live condition editor, the draft and the current order intact.
         const cards = this._el("rules").children;
         this._rules.forEach((rule, index) => {
-          if (cards[index]?.querySelector(".voice-host")) void this._populateVoices(cards[index], rule);
+          if (!cards[index]?.querySelector(".voice-host")) return;
+          this._refreshRuleOptions(cards[index], rule, index);
+          void this._populateVoices(cards[index], rule);
         });
         this._settings.renderLanguages(this._provider());
         this._settings.renderBackup(this._backup());
@@ -881,22 +897,8 @@ class AdaptiveTtsRootPanel extends HTMLElement {
     };
     collapse();
 
-    const info = this._provider();
+    this._refreshRuleOptions(card, rule, index);
     const language = q("rule-language");
-    const languages = info.supported_languages || [];
-    const suggestions = card.querySelector("datalist");
-    suggestions.id = "locales-" + index;
-    q("match-language").setAttribute("list", suggestions.id);
-    for (const code of new Set(
-      languages.flatMap((item) => [item.replaceAll("_", "-").split("-")[0], item]),
-    )) {
-      suggestions.append(new Option(languageName(code, this._hass.language), code));
-    }
-    language.append(new Option("Incoming language", ""));
-    for (const code of languages) language.append(new Option(languageName(code, this._hass.language), code));
-    if (rule.language && !languages.includes(rule.language))
-      language.append(new Option(rule.language + " — unavailable", rule.language));
-    language.value = rule.language || "";
     language.onchange = () => {
       if (language.value && this._suggestedLanguages.has(rule)) {
         rule.match_language = language.value.replaceAll("_", "-").split("-")[0];
@@ -912,13 +914,6 @@ class AdaptiveTtsRootPanel extends HTMLElement {
     for (const key of ["match_language", "speed", "style"]) {
       const field = q(key.replace("_", "-"));
       field.value = rule[key] ?? "";
-      if (
-        key !== "match_language" &&
-        info.supported_options &&
-        !info.supported_options.includes(key) &&
-        !rule[key]
-      )
-        field.parentElement.hidden = true;
       if (key === "match_language") {
         field.onchange = () => {
           if (!rule.language) void this._populateVoices(card, rule);
@@ -953,6 +948,33 @@ class AdaptiveTtsRootPanel extends HTMLElement {
       this._changed();
     });
     q("condition-host").append(selector);
+  }
+
+  _refreshRuleOptions(card, rule, index) {
+    const q = (key) => card.querySelector("." + key);
+    const info = this._provider();
+    const language = q("rule-language");
+    for (const key of ["speed", "style"]) {
+      q(key).parentElement.hidden = Boolean(
+        info.supported_options && !info.supported_options.includes(key) && !rule[key],
+      );
+    }
+    const languages = info.supported_languages || [];
+    const suggestions = card.querySelector("datalist");
+    suggestions.replaceChildren();
+    language.replaceChildren();
+    suggestions.id = "locales-" + index;
+    q("match-language").setAttribute("list", suggestions.id);
+    for (const code of new Set(
+      languages.flatMap((item) => [item.replaceAll("_", "-").split("-")[0], item]),
+    )) {
+      suggestions.append(new Option(languageName(code, this._hass.language), code));
+    }
+    language.append(new Option("Incoming language", ""));
+    for (const code of languages) language.append(new Option(languageName(code, this._hass.language), code));
+    if (rule.language && !languages.includes(rule.language))
+      language.append(new Option(rule.language + " — unavailable", rule.language));
+    language.value = rule.language || "";
   }
 
   _catalog(engine, language) {
