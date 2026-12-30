@@ -764,3 +764,39 @@ async def test_one_rejected_voice_does_not_disable_primary(hass, wrapper, requir
     assert not ir.async_get(hass).async_get_issue(
         DOMAIN, f"{entry.entry_id}_provider_failed"
     )
+
+
+@pytest.mark.parametrize("stage", ["tts", "companions", "after"])
+async def test_provider_appearing_during_setup(hass, wrapper, monkeypatch, stage):
+    entry, sources = wrapper
+    entity_id = get(hass, entry).entity_id
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    source = sources[PRIMARY]
+    source._attr_available = False
+    hass.states.async_set(PRIMARY, "unavailable")
+    forward = hass.config_entries.async_forward_entry_setups
+
+    def recover():
+        source._attr_available = True
+        hass.states.async_set(PRIMARY, "idle")
+
+    async def delayed(item, platforms):
+        result = await forward(item, platforms)
+        if item is entry and stage == ("tts" if "tts" in platforms else "companions"):
+            recover()
+        return result
+
+    monkeypatch.setattr(hass.config_entries, "async_forward_entry_setups", delayed)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    if stage == "after":
+        recover()
+    await hass.async_block_till_done()
+    registry = er.async_get(hass)
+    sensor = registry.async_get_entity_id(
+        "sensor", DOMAIN, f"{entry.entry_id}_active_voice"
+    )
+    select = registry.async_get_entity_id("select", DOMAIN, f"{entry.entry_id}_voice")
+    assert hass.states.get(entity_id).state != "unavailable"
+    assert hass.states.get(sensor).state == "default"
+    assert "en-US · soft" in hass.states.get(select).attributes["options"]
+    assert not source.calls

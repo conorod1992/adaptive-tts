@@ -168,15 +168,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             entity.refresh_capabilities()
             entity.async_write_ha_state()
             entity.status.refresh(
-                catalog_changed=event is not None
-                and event.data["entity_id"] == entity.underlying_entity_id
-                and (
-                    event.data.get("old_state") is None
-                    or event.data.get("new_state") is None
-                    or event.data["old_state"].state == "unavailable"
-                    or event.data["new_state"].state == "unavailable"
-                    or event.data["old_state"].attributes
-                    != event.data["new_state"].attributes
+                catalog_changed=event is None
+                or (
+                    event.data["entity_id"] == entity.underlying_entity_id
+                    and (
+                        event.data.get("old_state") is None
+                        or event.data.get("new_state") is None
+                        or event.data["old_state"].state == "unavailable"
+                        or event.data["new_state"].state == "unavailable"
+                        or event.data["old_state"].attributes
+                        != event.data["new_state"].attributes
+                    )
                 )
             )
 
@@ -196,6 +198,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 hass, provider_id, _registry_updated
             )
         )
+
+    # Providers can finish loading while the companion platforms are starting.
+    # Subscribe first, then reconcile state and the dropdown's cached catalogue.
+    _async_underlying_state_changed(None)
 
     update_lock = asyncio.Lock()
 
