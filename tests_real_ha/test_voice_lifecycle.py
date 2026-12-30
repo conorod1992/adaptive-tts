@@ -6,6 +6,7 @@ import pytest
 from homeassistant.components import tts
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.util import dt as dt_util
@@ -132,12 +133,15 @@ async def test_area_target_dashboard_and_scoped_clear(hass, wrapper):
     entity = get(hass, entry)
     registry = er.async_get(hass)
     area = ar.async_get(hass).async_create("Kitchen")
-    registry.async_update_entity(entity.entity_id, area_id=area.id)
+    device_id = registry.async_get(entity.entity_id).device_id
+    dr.async_get(hass).async_update_device(device_id, area_id=area.id)
     registry.async_update_entity(PRIMARY, area_id=area.id)
     sensor = registry.async_get_entity_id(
         "sensor", DOMAIN, f"{entry.entry_id}_active_voice"
     )
     select = registry.async_get_entity_id("select", DOMAIN, f"{entry.entry_id}_voice")
+    assert device_id and registry.async_get(select).device_id == device_id
+    assert registry.async_get(sensor).device_id == device_id
     assert hass.states.get(sensor).state == "default"
     await hass.services.async_call(
         "select",
@@ -197,7 +201,7 @@ async def test_timed_override_survives_reload_expires_and_stays_expired(
         await set_voice(hass, entity, "until", until=until.isoformat())
 
 
-async def test_rename_and_repair_recovery(hass, wrapper):
+async def test_rename_and_repair_recovery(hass, wrapper, freezer):
     entry, sources = wrapper
     entity = get(hass, entry)
     await set_voice(hass, entity, "until_changed")
@@ -212,6 +216,10 @@ async def test_rename_and_repair_recovery(hass, wrapper):
     key = f"{entry.entry_id}_missing_provider"
     sources.clear()
     hass.states.async_set("tts.renamed", "unavailable")
+    await hass.async_block_till_done()
+    assert not issues.async_get_issue(DOMAIN, key)
+    freezer.tick(timedelta(minutes=3, seconds=1))
+    async_fire_time_changed(hass)
     await hass.async_block_till_done()
     assert issues.async_get_issue(DOMAIN, key)
     sources["tts.renamed"] = source
@@ -308,6 +316,8 @@ async def test_backup_is_opt_in_and_does_not_pollute_cache_or_preview(hass, wrap
     assert result["underlying_entity_id"] == BACKUP
     assert result["options"]["voice"] == "piper"
     source.rejected.clear()
+    assert entity.status.cooling("primary")
+    entity.status.retry()
     assert await speak(hass, entity, options={"speed": "fast"}) == b"default"
     sources.pop(PRIMARY)
     hass.states.async_set(PRIMARY, "unavailable")

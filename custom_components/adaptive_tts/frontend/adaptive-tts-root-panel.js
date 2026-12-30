@@ -1,14 +1,7 @@
 import "./adaptive-tts-panel.js";
 
-function languageName(code, locale) {
-  try {
-    const name = new Intl.DisplayNames([locale || "en"], { type: "language" }).of(code.replaceAll("_", "-"));
-    if (name && name !== code) return name + " (" + code + ")";
-  } catch {
-    /* Provider-specific codes may not be valid locales. */
-  }
-  return code;
-}
+import { languageName, settingsFields, SpeechSettings } from "./adaptive-tts-settings.js";
+import { simulatorFields, VoiceSimulator } from "./adaptive-tts-simulator.js";
 
 async function loadConditionEditor(hass) {
   // A direct visit can precede both HA's configuration translations and
@@ -46,7 +39,7 @@ class AdaptiveTtsRootPanel extends HTMLElement {
     const tools = this.shadowRoot.querySelector("adaptive-tts-panel");
     if (tools) tools.hass = value;
     const state = value.states?.[this._engineMetadata?.status_entity];
-    if (state?.attributes?.reason && state !== this._sensorState) {
+    if (!this._watching && state?.attributes?.reason && state !== this._sensorState) {
       this._sensorState = state;
       this._renderStatus(state.attributes);
     }
@@ -127,9 +120,11 @@ class AdaptiveTtsRootPanel extends HTMLElement {
     window.addEventListener("click", this._linkClick, true);
     window.navigation?.addEventListener("navigate", this._navigate);
     if (this._hass && !this._loaded && !this._loading) void this._load();
+    else if (this._entityId) void this._watchStatus();
   }
 
   disconnectedCallback() {
+    this._stopWatching();
     window.removeEventListener("beforeunload", this._warnUnload);
     window.removeEventListener("location-changed", this._locationChanged);
     window.removeEventListener("click", this._linkClick, true);
@@ -158,13 +153,13 @@ class AdaptiveTtsRootPanel extends HTMLElement {
         .help { font-size: 13px; line-height: 1.45; margin: 6px 0 0; }
         label.field { display: flex; flex-direction: column; gap: 7px; font-size: 13px; color: var(--secondary-text-color); }
         .field-label { color: var(--primary-text-color); font-weight: 500; }
-        select, input[type="text"] {
+        select, input[type="text"], input[type="number"] {
           box-sizing: border-box; width: 100%; min-height: 42px; padding: 10px 12px;
           color: var(--primary-text-color); background: var(--card-background-color);
           border: 1px solid var(--divider-color); border-radius: 8px; font: inherit;
           transition: border-color .15s ease, box-shadow .15s ease;
         }
-        select:focus, input[type="text"]:focus {
+        select:focus, input[type="text"]:focus, input[type="number"]:focus {
           outline: none; border-color: var(--primary-color);
           box-shadow: 0 0 0 2px var(--routing-accent-soft);
         }
@@ -244,16 +239,24 @@ class AdaptiveTtsRootPanel extends HTMLElement {
         @media (max-width: 480px) {
           .rule-identity { grid-template-columns: 1fr; }
           .priority { justify-self: start; }
-          .rule-head-actions { width: 100%; }
+          .rule-head-actions { width: 100%; gap: 6px; }
+          .rule-head-actions .enabled { flex: 1 0 calc(100% - 92px); box-sizing: border-box; }
           .rule-head, .rule-body, .voice-section, .conditions { padding: 12px; }
           .condition-host { padding: 6px; }
           .rule-head { gap: 12px; }
           .active { gap: 12px; }
           .routing-shell h2 { font-size: 20px; }
-          .rule-actions { width: 100%; }
-          .rule-actions button { flex: 1; }
+          .rule-actions { display: contents; }
+          .rule-actions button:not(.icon) { flex: 1 0 auto; padding-inline: 8px; }
         }
-        :host { overflow-wrap: anywhere; }
+        :host { overflow-wrap: anywhere; container-type: inline-size; }
+        .rule-actions { min-width: 0; }
+        .rule-actions button { flex: 0 0 auto; overflow-wrap: normal; white-space: nowrap; }
+        #select-languages { display:grid; gap:4px; max-height:190px; overflow:auto; margin:12px 0;
+          grid-template-columns:repeat(auto-fill, minmax(min(225px,100%),1fr)); }
+        #select-languages label { display:flex; gap:6px; align-items:center; min-height:32px; }
+        #sim-result { white-space:pre-line; }
+        #selection h3, #selection details + details { margin-top:20px; }
         [hidden] { display: none !important; }
         header { position:sticky; top:0; z-index:3; display:flex; align-items:center; gap:8px; padding: 6px 16px;
           color:var(--app-header-text-color, var(--primary-text-color));
@@ -281,8 +284,9 @@ class AdaptiveTtsRootPanel extends HTMLElement {
         .condition-host { overflow:auto; }
         .save-bar { position:sticky; bottom:0; z-index:2; background:var(--card-background-color); padding-bottom:12px; }
         #editor { overflow:visible; }
+        .always-on { margin:12px 18px; color:var(--warning-color, #b56200); }
         .warn { color:var(--warning-color, #b56200); font-size:13px; }
-        @media(max-width:850px) {
+        @container (max-width: 930px) {
           .rule-body, .rule-head { grid-template-columns: minmax(0,1fr); }
           .rule-head-actions { justify-content:flex-start; }
           .routing-shell { padding:16px; }
@@ -308,14 +312,19 @@ class AdaptiveTtsRootPanel extends HTMLElement {
               <div><span class="help">Persistent override</span><strong id="persistent"></strong><span id="expiry"></span></div>
             </div>
             <div id="last" class="help"></div>
+            <p class="help" id="last-error"></p>
+            <p class="help" id="failover"></p>
+            <button type="button" class="secondary" id="retry-primary" hidden>Retry now</button>
             <p id="issues" role="status"></p>
-            <details>
+            ${simulatorFields}
+            <details id="providers">
               <summary>Speech providers</summary>
               <div class="settings">
                 <label class="field">Primary provider<select id="primary"></select></label>
                 <label class="field">Backup provider<select id="backup"></select></label>
               </div>
-              <p class="help">A backup receives the text if synthesis fails before audio starts. It uses its own voice. Changing the primary clears provider-specific overrides and keeps your rules. Save below to apply changes.</p>
+              <p class="help">The backup receives the reply only if the primary fails before audio starts. Changing the primary clears its overrides and keeps the rules. Changing the backup resets its voices. Use Save changes below to apply changes.</p>
+              <div id="speech-settings">${settingsFields}</div>
             </details>
           </div>
         </ha-card>
@@ -329,12 +338,25 @@ class AdaptiveTtsRootPanel extends HTMLElement {
           </div>
           <div id="rules" class="rules"></div>
           <div class="save-bar">
-            <button id="save-rules" disabled>Save routing rules</button>
+            <button id="save-rules" disabled>Save changes</button>
             <span id="routing-status" class="status" role="status"></span>
           </div>
         </ha-card>
         <div id="tools"></div>
       </main>`;
+    const catalog = (engine, language) => this._catalog(engine, language);
+    this._settings = new SpeechSettings(
+      this.shadowRoot,
+      () => this._hass?.language,
+      () => this._changed(),
+      catalog,
+    );
+    this._simulator = new VoiceSimulator(
+      this.shadowRoot,
+      () => this._hass?.language,
+      catalog,
+      (msg) => this._hass.callWS(msg),
+    );
     this._el("routing-engine").onchange = () => void this._switch(this._el("routing-engine").value);
     this._el("menu").onclick = () =>
       this.dispatchEvent(new CustomEvent("hass-toggle-menu", { bubbles: true, composed: true }));
@@ -347,14 +369,27 @@ class AdaptiveTtsRootPanel extends HTMLElement {
     this._el("refresh").onclick = () => {
       if (!this._saving && !this._loading && this._confirmLeave()) void this._load();
     };
+    this._el("retry-primary").onclick = async () => {
+      const entity_id = this._entityId;
+      try {
+        await this._hass.callWS({ type: "adaptive_tts/retry_primary", entity_id });
+        if (entity_id === this._entityId) this._setStatus("Retry delays cleared. The next synthesis will use normal routing.");
+      } catch {
+        if (entity_id === this._entityId) this._setStatus("Could not reset retries.", true);
+      }
+    };
     this._el("add-rule").onclick = () => this._addRule();
     this._el("save-rules").onclick = () => void this._save();
     this._el("copy").onclick = () => void this._copy();
     this._el("primary").onchange = () => {
+      this._settings.renderLanguages(this._provider());
       this._changed("Save to change the primary provider. Check the rules for compatible voices.");
       this._renderRules();
     };
-    this._el("backup").onchange = () => this._changed();
+    this._el("backup").onchange = () => {
+      this._settings.renderBackup(this._backup());
+      this._changed();
+    };
   }
   async _load() {
     this._loading = true;
@@ -407,6 +442,8 @@ class AdaptiveTtsRootPanel extends HTMLElement {
   }
 
   _reset() {
+    this._stopWatching();
+    this._simulator.clear();
     this._entityId = null;
     this._engineMetadata = null;
     this._sensorState = null;
@@ -454,7 +491,9 @@ class AdaptiveTtsRootPanel extends HTMLElement {
         history.replaceState(history.state, "", url);
       }
       this._renderStatus(this._engineMetadata.status);
+      void this._watchStatus();
       this._renderProviders();
+      this._simulator.load(entityId, this._engineMetadata);
       this._el("selection").hidden = false;
       this._el("actions").hidden = false;
       this._el("save-rules").disabled = false;
@@ -492,20 +531,44 @@ class AdaptiveTtsRootPanel extends HTMLElement {
     const id = this._loadId;
     const ticket = (this._metadataTicket = Symbol());
     try {
-      const info = await this._hass.callWS({ type: "adaptive_tts/engine", engine_id: this._entityId });
+      // The initial provider list may predate the backup's first connection.
+      const backupId = availabilityChanged && this._el("backup").value;
+      const [info, backup] = await Promise.all([
+        this._hass.callWS({ type: "adaptive_tts/engine", engine_id: this._entityId }),
+        backupId
+          ? this._hass.callWS({ type: "adaptive_tts/engine", engine_id: backupId }).catch(() => null)
+          : null,
+      ]);
       if (id !== this._loadId || ticket !== this._metadataTicket) return;
       if (this._draftProviderConflict(info)) {
         this._setStatus("Providers changed elsewhere. Review your edits before reloading.", true);
         return;
+      }
+      if (backupId && backup?.engine_id === backupId) {
+        const engines = this._info.engines;
+        const index = engines.findIndex((item) => item.engine_id === backupId);
+        if (index < 0) engines.push(backup);
+        else engines[index] = backup;
       }
       this._engineMetadata = info;
       this._available = this._availability();
       this._renderStatus(info.status);
       if (availabilityChanged) this._el("tools").firstElementChild?.refreshProvider?.();
       this._voices.clear();
-      if (!this._dirty) {
+      if (availabilityChanged) this._simulator.refreshLanguages(info);
+      if (!this._dirty && !this._saving) {
         this._renderProviders();
         this._renderRules();
+      } else if (availabilityChanged) {
+        // Keep the live condition editor, the draft and the current order intact.
+        const cards = this._el("rules").children;
+        this._rules.forEach((rule, index) => {
+          if (!cards[index]?.querySelector(".voice-host")) return;
+          this._refreshRuleOptions(cards[index], rule, index);
+          void this._populateVoices(cards[index], rule);
+        });
+        this._settings.renderLanguages(this._provider());
+        this._settings.renderBackup(this._backup());
       }
       return true;
     } catch {
@@ -513,10 +576,37 @@ class AdaptiveTtsRootPanel extends HTMLElement {
     }
   }
 
+  _stopWatching() {
+    this._watching = null;
+    this._unsubStatus?.();
+    this._unsubStatus = null;
+  }
+
+  async _watchStatus() {
+    const connection = this._hass.connection;
+    if (!this.isConnected || !connection?.subscribeMessage) return;
+    this._stopWatching();
+    const ticket = (this._watching = Symbol());
+    try {
+      const unsubscribe = await connection.subscribeMessage(
+        (status) => {
+          if (this._watching === ticket) this._renderStatus(status);
+        },
+        { type: "adaptive_tts/subscribe_status", entity_id: this._entityId },
+      );
+      if (this._watching === ticket) this._unsubStatus = unsubscribe;
+      else unsubscribe();
+    } catch {
+      // The sensor remains a fallback on an older server or during reload.
+      if (this._watching === ticket) this._watching = null;
+    }
+  }
+
   _renderStatus(status = {}) {
+    const ruleLabel = (item) => (item.rule_position ? item.rule_position + ". " + item.rule : item.rule);
     const voice = (item) =>
       item?.voice
-        ? [item.voice, item.language && languageName(item.language, this._hass.language)]
+        ? [item.voice_name || item.voice, item.language && languageName(item.language, this._hass.language)]
             .filter(Boolean)
             .join(" · ")
         : "None";
@@ -525,17 +615,55 @@ class AdaptiveTtsRootPanel extends HTMLElement {
       : status.reason === "Unavailable"
         ? "Unavailable"
         : "Provider default";
-    this._el("reason").textContent = [status.reason, status.rule, status.provider]
+    this._el("reason").textContent = [status.reason, ruleLabel(status), status.provider]
       .filter(Boolean)
       .join(" · ");
-    this._el("pending").textContent = voice(status.next_request);
+    this._el("pending").textContent =
+      voice(status.next_request) +
+      (status.next_request?.until ? " · Until " + new Date(status.next_request.until).toLocaleString() : "");
     this._el("persistent").textContent = voice(status.persistent);
     this._el("expiry").textContent = status.persistent?.until
       ? "Until " + new Date(status.persistent.until).toLocaleString()
       : "";
     this._el("last").textContent = status.last
       ? "Last synthesis · " +
-        [status.last.voice || "Provider default", status.last.provider, status.last.reason, status.last.rule]
+        [
+          status.last.voice_name || status.last.voice || "Provider default",
+          status.last.provider,
+          status.last.reason,
+          ruleLabel(status.last),
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : "";
+    const retries = Object.entries(status.retry_at || {});
+    this._el("failover").textContent = [
+      status.backup_since && "Using backup since " + new Date(status.backup_since).toLocaleString(),
+      !status.backup_since && status.last_backup_at &&
+        "Last used backup " + new Date(status.last_backup_at).toLocaleString(),
+      status.recovery_pending && "Primary recovery unconfirmed",
+      status.primary_error,
+      ...retries.map(
+        ([key, time]) =>
+          (status.retry_labels?.[key] || (key === "primary" ? "Primary" : "Rule voice")) +
+          " will retry on demand after " +
+          new Date(time).toLocaleTimeString(),
+      ),
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    this._el("retry-primary").hidden = !retries.length;
+    const error = status.last_error;
+    this._el("last-error").textContent = error
+      ? [
+          "Last error",
+          new Date(error.time).toLocaleString(),
+          error.provider,
+          error.attempt,
+          error.reason,
+          error.recovered_by && "Recovered with " + error.recovered_by,
+          error.recovery,
+        ]
           .filter(Boolean)
           .join(" · ")
       : "";
@@ -543,7 +671,10 @@ class AdaptiveTtsRootPanel extends HTMLElement {
       this._engineMetadata.primary_available === false
         ? "Primary provider unavailable. Saved voice IDs are preserved."
         : "",
-      status.suspended ? "Override suspended. " + status.suspended : "",
+      status.suspended
+        ? (status.blocked ? "Speech blocked. Change or clear the required voice. " : "Override suspended. ") +
+          status.suspended
+        : "",
       ...Object.entries(status.rule_errors || {}).map(([name, error]) => name + " — " + error),
     ]
       .filter(Boolean)
@@ -574,6 +705,13 @@ class AdaptiveTtsRootPanel extends HTMLElement {
     }
     this._el("copy-label").hidden = this._el("copy").hidden = !copy.options.length;
     this._el("copy").disabled = false;
+    this._settings.load(meta.settings, this._provider(), this._backup());
+  }
+
+  _backup() {
+    const id = this._el("backup").value;
+    if (!id) return null;
+    return this._info.engines.find((item) => item.engine_id === id) || { engine_id: id };
   }
 
   _changed(message = "Unsaved changes.") {
@@ -593,7 +731,8 @@ class AdaptiveTtsRootPanel extends HTMLElement {
       if (id !== this._loadId) return;
       if (!rules.length) return this._setStatus("The selected entity has no rules.");
       if (rules.length + this._rules.length > 50) throw new Error("Copying would exceed 50 rules.");
-      this._rules.push(...structuredClone(rules).map((rule) => ({ ...rule, id: newId() })));
+      for (const rule of structuredClone(rules))
+        this._rules.push({ ...rule, id: newId(), name: this._uniqueName(rule.name) });
       this._changed("Rules copied. Review voices and save to apply.");
       this._renderRules();
     } catch (err) {
@@ -603,13 +742,33 @@ class AdaptiveTtsRootPanel extends HTMLElement {
     }
   }
 
+  _uniqueName(source) {
+    const names = new Set(this._rules.map((rule) => rule?.name?.trim()));
+    if (source && !names.has(source)) return source;
+    for (let i = source ? 1 : this._rules.length + 1; ; i++) {
+      const suffix = i === 1 ? " (copy)" : " (copy " + i + ")";
+      const name = source ? source.slice(0, 100 - suffix.length) + suffix : "Routing rule " + i;
+      if (!names.has(name)) return name;
+    }
+  }
+
+  _duplicate(index) {
+    if (this._rules.length >= 50) return;
+    const copy = structuredClone(this._rules[index]);
+    copy.id = newId();
+    copy.name = this._uniqueName(copy.name);
+    this._rules.splice(index + 1, 0, copy);
+    this._changed("Rule duplicated. Review the copy and save.");
+    this._renderRules();
+  }
+
   _addRule() {
     if (!this._entityId || this._rules.length >= 50) return;
     const info = this._provider();
     const language = info.default_language || info.supported_languages?.[0] || "";
     this._rules.push({
       id: newId(),
-      name: "Routing rule " + (this._rules.length + 1),
+      name: this._uniqueName(),
       enabled: true,
       conditions: [],
       language: language || null,
@@ -665,13 +824,15 @@ class AdaptiveTtsRootPanel extends HTMLElement {
         <div class="rule-head-actions">
           <label class="enabled"><input class="rule-enabled" type="checkbox"> Enabled</label>
           <div class="rule-actions">
-            <button class="secondary collapse"></button>
             <button class="secondary icon move-up" aria-label="Move rule up" title="Move rule up">↑</button>
             <button class="secondary icon move-down" aria-label="Move rule down" title="Move rule down">↓</button>
+            <button class="secondary collapse"></button>
+            <button class="secondary duplicate-rule">Duplicate</button>
             <button class="secondary danger delete-rule">Delete</button>
           </div>
         </div>
       </div>
+      <p class="always-on" role="status" hidden>All conditions are disabled. This rule always matches eligible requests.</p>
       <div class="rule-body">
         <div class="voice-section">
           <label class="field">When the incoming language is
@@ -699,8 +860,17 @@ class AdaptiveTtsRootPanel extends HTMLElement {
     const enabled = q("rule-enabled");
     enabled.checked = rule.enabled !== false;
     card.classList.toggle("disabled", !enabled.checked);
+    const warnAlways = () => {
+      q("always-on").hidden =
+        !enabled.checked ||
+        !Array.isArray(rule.conditions) ||
+        !rule.conditions.length ||
+        !rule.conditions.every((condition) => condition?.enabled === false);
+    };
+    warnAlways();
     enabled.onchange = () => {
       rule.enabled = enabled.checked;
+      warnAlways();
       card.classList.toggle("disabled", !enabled.checked);
       this._changed();
     };
@@ -713,6 +883,8 @@ class AdaptiveTtsRootPanel extends HTMLElement {
     q("move-down").disabled = index === this._rules.length - 1;
     q("move-up").onclick = () => this._move(index, -1);
     q("move-down").onclick = () => this._move(index, 1);
+    q("duplicate-rule").disabled = this._rules.length >= 50;
+    q("duplicate-rule").onclick = () => this._duplicate(index);
     q("delete-rule").onclick = () => this._delete(index);
     q("test-conditions").onclick = () => void this._testRoutingConditions(index, card);
 
@@ -728,22 +900,8 @@ class AdaptiveTtsRootPanel extends HTMLElement {
     };
     collapse();
 
-    const info = this._provider();
+    this._refreshRuleOptions(card, rule, index);
     const language = q("rule-language");
-    const languages = info.supported_languages || [];
-    const suggestions = card.querySelector("datalist");
-    suggestions.id = "locales-" + index;
-    q("match-language").setAttribute("list", suggestions.id);
-    for (const code of new Set(
-      languages.flatMap((item) => [item.replaceAll("_", "-").split("-")[0], item]),
-    )) {
-      suggestions.append(new Option(languageName(code, this._hass.language), code));
-    }
-    language.append(new Option("Incoming language", ""));
-    for (const code of languages) language.append(new Option(languageName(code, this._hass.language), code));
-    if (rule.language && !languages.includes(rule.language))
-      language.append(new Option(rule.language + " — unavailable", rule.language));
-    language.value = rule.language || "";
     language.onchange = () => {
       if (language.value && this._suggestedLanguages.has(rule)) {
         rule.match_language = language.value.replaceAll("_", "-").split("-")[0];
@@ -759,13 +917,6 @@ class AdaptiveTtsRootPanel extends HTMLElement {
     for (const key of ["match_language", "speed", "style"]) {
       const field = q(key.replace("_", "-"));
       field.value = rule[key] ?? "";
-      if (
-        key !== "match_language" &&
-        info.supported_options &&
-        !info.supported_options.includes(key) &&
-        !rule[key]
-      )
-        field.parentElement.hidden = true;
       if (key === "match_language") {
         field.onchange = () => {
           if (!rule.language) void this._populateVoices(card, rule);
@@ -796,9 +947,52 @@ class AdaptiveTtsRootPanel extends HTMLElement {
     selector.addEventListener("value-changed", (event) => {
       if (!card.isConnected) return;
       rule.conditions = structuredClone(event.detail.value || []);
+      warnAlways();
       this._changed();
     });
     q("condition-host").append(selector);
+  }
+
+  _refreshRuleOptions(card, rule, index) {
+    const q = (key) => card.querySelector("." + key);
+    const info = this._provider();
+    const language = q("rule-language");
+    for (const key of ["speed", "style"]) {
+      q(key).parentElement.hidden = Boolean(
+        info.supported_options && !info.supported_options.includes(key) && !rule[key],
+      );
+    }
+    const languages = info.supported_languages || [];
+    const suggestions = card.querySelector("datalist");
+    suggestions.replaceChildren();
+    language.replaceChildren();
+    suggestions.id = "locales-" + index;
+    q("match-language").setAttribute("list", suggestions.id);
+    for (const code of new Set(
+      languages.flatMap((item) => [item.replaceAll("_", "-").split("-")[0], item]),
+    )) {
+      suggestions.append(new Option(languageName(code, this._hass.language), code));
+    }
+    language.append(new Option("Incoming language", ""));
+    for (const code of languages) language.append(new Option(languageName(code, this._hass.language), code));
+    if (rule.language && !languages.includes(rule.language))
+      language.append(new Option(rule.language + " — unavailable", rule.language));
+    language.value = rule.language || "";
+  }
+
+  _catalog(engine, language) {
+    const key = JSON.stringify([engine, language]);
+    const cache = this._voices;
+    if (!cache.has(key)) {
+      cache.set(
+        key,
+        this._hass.callWS({ type: "adaptive_tts/engine", engine_id: engine, language }).catch(() => {
+          cache.delete(key);
+          return null;
+        }),
+      );
+    }
+    return cache.get(key);
   }
 
   async _populateVoices(card, rule) {
@@ -814,24 +1008,13 @@ class AdaptiveTtsRootPanel extends HTMLElement {
         })) ||
       provider.default_language;
     const host = card.querySelector(".voice-host");
-    const warning = card.querySelector(".warn");
+    const warning = card.querySelector(".voice-host + .warn");
     const token = (host.ticket = Symbol());
-    host.textContent = "Loading voices…";
+    if (!host.firstElementChild || this._newVoices.has(rule)) host.textContent = "Loading voices…";
     warning.textContent = "";
     let info;
     if (language && provider.primary_available !== false && provider.available !== false) {
-      const key = JSON.stringify([engine, language]);
-      if (!this._voices.has(key)) {
-        const cache = this._voices;
-        cache.set(
-          key,
-          this._hass.callWS({ type: "adaptive_tts/engine", engine_id: engine, language }).catch(() => {
-            cache.delete(key);
-            return null;
-          }),
-        );
-      }
-      info = await this._voices.get(key);
+      info = await this._catalog(engine, language);
     }
     if (!card.isConnected || host.ticket !== token) return;
     const voices = info?.voices || [];
@@ -888,6 +1071,7 @@ class AdaptiveTtsRootPanel extends HTMLElement {
     const changing =
       primary !== (meta.underlying_entity_id || "") || backup !== (meta.backup_entity_id || null);
     try {
+      const settings = this._settings.payload();
       const rules = structuredClone(this._rules);
       for (const [index, rule] of rules.entries()) {
         if (!rule?.name?.trim()) throw new Error("Rule " + (index + 1) + " needs a name.");
@@ -914,6 +1098,7 @@ class AdaptiveTtsRootPanel extends HTMLElement {
         entity_id: entityId,
         rules,
         base_rules: this._base,
+        ...settings,
         ...(meta.config_entry_id ? { config_entry_id: meta.config_entry_id } : {}),
         ...(meta.underlying_entity_id
           ? {
@@ -927,9 +1112,14 @@ class AdaptiveTtsRootPanel extends HTMLElement {
           : {}),
       });
       if (this._entityId !== entityId) return;
+      this._metadataTicket = Symbol();
       this._base = structuredClone(result.rules);
+      if (result.settings) {
+        this._settings.base = structuredClone(result.settings);
+        this._engineMetadata.settings = meta.settings = result.settings;
+      }
+      this._simulator.clear();
       if (changing) {
-        this._metadataTicket = Symbol();
         this._engineMetadata = meta;
         meta.underlying_entity_id = primary;
         meta.backup_entity_id = backup;
@@ -941,7 +1131,7 @@ class AdaptiveTtsRootPanel extends HTMLElement {
         this._dirty = false;
         this._rules = structuredClone(this._base);
         this._renderRules();
-        this._setStatus("Routing rules saved.", false, true);
+        this._setStatus("Changes saved.", false, true);
       }
       if (changing) void this._providerReloaded(entityId);
     } catch (err) {
@@ -961,6 +1151,7 @@ class AdaptiveTtsRootPanel extends HTMLElement {
       if (id !== this._loadId || !this.isConnected || this._entityId !== entityId) return;
       if (await this._refreshMetadata()) {
         this._mountTools();
+        this._simulator.load(entityId, this._engineMetadata);
         return;
       }
     }

@@ -8,6 +8,8 @@ VERSION: Final = "2.4.0"
 
 CONF_UNDERLYING_TTS_ENTITY: Final = "underlying_tts_entity"
 CONF_BACKUP: Final = "backup_tts_entity"
+CONF_SPEECH_SETTINGS: Final = "speech_settings"
+ATTR_EXPIRES_IN: Final = "expires_in"
 PROVIDER_KEYS: Final = (CONF_UNDERLYING_TTS_ENTITY, CONF_BACKUP)
 CONF_ROUTING_RULES: Final = "conditional_voice_routing"
 

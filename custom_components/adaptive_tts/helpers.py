@@ -9,8 +9,25 @@ from homeassistant.components.tts.helper import get_engine_instance
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 
-from .const import CONF_BACKUP, CONF_UNDERLYING_TTS_ENTITY, DOMAIN, PROVIDER_KEYS
+from .const import (
+    CONF_BACKUP,
+    CONF_SPEECH_SETTINGS,
+    CONF_UNDERLYING_TTS_ENTITY,
+    DOMAIN,
+    PROVIDER_KEYS,
+)
+
+
+def device_info(entry: ConfigEntry) -> DeviceInfo:
+    """Group all three existing unique IDs on one Home Assistant service."""
+    return DeviceInfo(
+        identifiers={(DOMAIN, entry.entry_id)},
+        name=entry.title,
+        entry_type=DeviceEntryType.SERVICE,
+        manufacturer="Adaptive TTS",
+    )
 
 
 def entry_config(entry: ConfigEntry) -> dict[str, Any]:
@@ -37,14 +54,24 @@ def provider_errors(hass, values: dict, current: dict | None = None) -> dict:
     return errors
 
 
-def provider_options(hass: HomeAssistant, current: dict, changes: dict) -> dict:
+def provider_options(hass: HomeAssistant, entry: ConfigEntry, changes: dict) -> dict:
     """Keep stable registry identities alongside the human-readable entity IDs."""
-    options = dict(current)
+    current = entry_config(entry)
+    options = dict(entry.options)
     registry = er.async_get(hass)
     for key in PROVIDER_KEYS:
         if key not in changes:
             continue
         entity_id = changes[key]
+        if (
+            key == CONF_BACKUP
+            and entity_id != current.get(key)
+            and CONF_SPEECH_SETTINGS in options
+        ):
+            options[CONF_SPEECH_SETTINGS] = {
+                **options[CONF_SPEECH_SETTINGS],
+                "backup_voices": {},
+            }
         options[key] = entity_id
         registry_key = f"{key}_registry_id"
         options.pop(registry_key, None)
@@ -62,7 +89,13 @@ def sync_provider_ids(hass: HomeAssistant, entry: ConfigEntry) -> None:
         if not (entity_id := config.get(key)):
             continue
         registry_key = f"{key}_registry_id"
-        if item := registry.async_get(config.get(registry_key) or entity_id):
+        stored = config.get(registry_key)
+        item = registry.async_get(stored) if stored else None
+        # A re-created provider can have the same entity ID and a new
+        # registry ID. Only rebind if the previous identity disappeared.
+        if item is None:
+            item = registry.async_get(entity_id)
+        if item and item.platform != DOMAIN and item.entity_id.startswith("tts."):
             if item.entity_id != entity_id:
                 options[key] = item.entity_id
             if item.id != config.get(registry_key):

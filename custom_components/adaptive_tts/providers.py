@@ -47,7 +47,10 @@ def provider_defaults(provider: TextToSpeechEntity) -> dict[str, Any]:
     return {
         key: value
         for key, value in (provider.default_options or {}).items()
-        if key not in PREFERRED_OUTPUT_OPTIONS and key != CACHE_POLICY_OPTION
+        # OpenAI reads its native format from the merged provider defaults.
+        # Caller conversion preferences are still handled exclusively by Core.
+        if (key == ATTR_PREFERRED_FORMAT or key not in PREFERRED_OUTPUT_OPTIONS)
+        and key != CACHE_POLICY_OPTION
     }
 
 
@@ -149,7 +152,7 @@ def primary_requests(
     language: str,
     options: Mapping[str, Any],
 ) -> Iterator[ResolvedRequest]:
-    """Retry a rejected automatic route once with ordinary pipeline settings."""
+    """Offer the selected voice, then distinct ordinary pipeline settings."""
     provider_id = snapshot.underlying_entity_id
     supplied = {
         key: value
@@ -157,16 +160,37 @@ def primary_requests(
         if key != CACHE_POLICY_OPTION and key not in PREFERRED_OUTPUT_OPTIONS
     }
     normal = {**snapshot.defaults, **supplied}
+
+    def ordinary(previous: ResolvedRequest | None = None):
+        """Keep caller options, but never retry an identical rejected voice."""
+        reason = "Requested voice" if supplied.get("voice") else "Provider default"
+        if not previous or previous.language != language or previous.options != normal:
+            yield ResolvedRequest(provider_id, language, normal, reason)
+        # When both selected the same voice, removing just the rule's style
+        # or speed may still leave the caller requesting a rejected voice.
+        if (
+            previous
+            and previous.language == language
+            and supplied.get("voice")
+            and supplied["voice"] == previous.options.get("voice")
+            and supplied["voice"] != snapshot.defaults.get("voice")
+        ):
+            fallback = {
+                **snapshot.defaults,
+                **{k: v for k, v in supplied.items() if k != "voice"},
+            }
+            yield ResolvedRequest(provider_id, language, fallback, "Provider default")
+
     if override := snapshot.voice_override:
         locale = override.language or language
         try:
             validate_voice(provider, provider_id, locale, override.voice)
-        except InvalidVoice:
-            if snapshot.override_scope == SCOPE_NEXT_REQUEST:
+        except HomeAssistantError:
+            if snapshot.require_voice:
                 raise
             # A removed persistent voice remains stored and resumes if restored.
         else:
-            yield ResolvedRequest(
+            selected = ResolvedRequest(
                 provider_id,
                 locale,
                 {**normal, "voice": override.voice},
@@ -175,8 +199,16 @@ def primary_requests(
                 else "Timed override"
                 if override.until
                 else "Persistent override",
+                override_token=override.token,
             )
+            yield selected
+            # A rejected manual voice may fall back to ordinary pipeline
+            # settings, without unexpectedly selecting another automatic rule.
+            if snapshot.require_voice or language not in provider.supported_languages:
+                return
+            yield from ordinary(selected)
             return
+    selected = None
     for route in snapshot.routes:
         if not route.applies(language, bool(supplied.get("voice"))):
             continue
@@ -185,38 +217,59 @@ def primary_requests(
             routed = route_options(provider, provider_id, route, locale)
         except HomeAssistantError:
             continue
-        yield ResolvedRequest(
+        selected = ResolvedRequest(
             provider_id, locale, {**normal, **routed}, "Routing rule", route
         )
+        yield selected
         break
     if language not in provider.supported_languages:
         raise HomeAssistantError(
             f"Language '{language}' is not supported by {provider_id}"
         )
-    reason = "Requested voice" if supplied.get("voice") else "Provider default"
-    yield ResolvedRequest(provider_id, language, normal, reason)
+    yield from ordinary(selected)
+
+
+def _locale_key(locale: str) -> str:
+    """Providers use both BCP 47 hyphens and locale-style underscores."""
+    return locale.replace("_", "-").casefold()
 
 
 def backup_request(
-    provider: TextToSpeechEntity, provider_id: str, language: str
+    provider: TextToSpeechEntity,
+    provider_id: str,
+    language: str,
+    voices: Mapping[str, str] | None = None,
 ) -> ResolvedRequest:
     """Keep the incoming language, accepting a different accent when necessary."""
     languages = provider.supported_languages
     locale = language
     if locale not in languages:
-        base = language.replace("_", "-").split("-")[0].lower()
-        locale = next(
-            (
-                item
-                for item in languages
-                if item.replace("_", "-").split("-")[0].lower() == base
-            ),
-            None,
-        )
+        key = _locale_key(language)
+        locale = next((item for item in languages if _locale_key(item) == key), None)
+        if not locale:
+            base = key.partition("-")[0]
+            locale = next(
+                (item for item in languages if language_matches(base, item)), None
+            )
         if not locale:
             raise HomeAssistantError(
                 f"Backup provider {provider_id} does not support {language}"
             )
-    return ResolvedRequest(
-        provider_id, locale, provider_defaults(provider), "Backup provider"
+    defaults = provider_defaults(provider)
+    choices = voices or {}
+    voice = choices.get(locale) or next(
+        (
+            value
+            for code, value in choices.items()
+            if _locale_key(code) == _locale_key(locale)
+        ),
+        None,
     )
+    if voice:
+        try:
+            validate_voice(provider, provider_id, locale, voice)
+        except HomeAssistantError:
+            pass  # A stale preference must not disable a healthy backup.
+        else:
+            defaults["voice"] = voice
+    return ResolvedRequest(provider_id, locale, defaults, "Backup provider")

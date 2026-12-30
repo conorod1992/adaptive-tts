@@ -15,6 +15,8 @@ from pathlib import Path
 import homeassistant
 
 ROOT_DOMAINS = ("assist_pipeline", "frontend", "http", "panel_custom", "tts")
+# Cloud imports the Alexa camera helpers during module initialization.
+PROVIDER_DOMAINS = ("camera", "cloud", "elevenlabs", "openai_conversation", "wyoming")
 
 
 def _component_root() -> Path:
@@ -45,6 +47,10 @@ def collect_requirements() -> list[str]:
         pending.extend(manifest.get("dependencies", ()))
         pending.extend(manifest.get("after_dependencies", ()))
 
+    # Import the real TTS entities in the streaming contract tests. Their
+    # network clients are simulated, and we don't set up unrelated platforms.
+    for domain in PROVIDER_DOMAINS:
+        requirements.update(_load_manifest(domain).get("requirements", ()))
     return sorted(requirements)
 
 

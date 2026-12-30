@@ -5,13 +5,15 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-from homeassistant.components import panel_custom
+from homeassistant.components import panel_custom, websocket_api
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import (
     async_track_entity_registry_updated_event,
     async_track_state_change_event,
@@ -19,6 +21,7 @@ from homeassistant.helpers.event import (
 from homeassistant.helpers.typing import ConfigType
 
 from .const import (
+    CONF_SPEECH_SETTINGS,
     DATA_ENTITIES,
     DATA_FRONTEND_REGISTERED,
     DATA_SERVICES_REGISTERED,
@@ -29,6 +32,7 @@ from .const import (
     STATIC_URL_PATH,
 )
 from .helpers import entry_config, is_adaptive_entity, sync_provider_ids
+from .inspection import websocket_retry, websocket_simulate, websocket_subscribe
 from .preview import async_register_websocket_commands
 from .routing import (
     async_register_websocket_commands as async_register_routing_commands,
@@ -80,6 +84,9 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             require_admin=True,
         )
         async_register_websocket_commands(hass)
+        websocket_api.async_register_command(hass, websocket_simulate)
+        websocket_api.async_register_command(hass, websocket_retry)
+        websocket_api.async_register_command(hass, websocket_subscribe)
         async_register_routing_commands(hass)
         async_register_routing_test_commands(hass)
         domain_data[DATA_FRONTEND_REGISTERED] = True
@@ -93,11 +100,16 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Remove quiet-hours settings from config entries created before version 2."""
-    if entry.version >= 2:
+    if entry.version > 2 or (entry.version == 2 and entry.minor_version >= 2):
         return True
 
     data = dict(entry.data)
     options = dict(entry.options)
+    # Preserve 2.4 select.select_option strings on existing dashboards.
+    if entry.version == 2:
+        settings = dict(entry_config(entry).get(CONF_SPEECH_SETTINGS, {}))
+        settings.setdefault("use_voice_ids", True)
+        options[CONF_SPEECH_SETTINGS] = settings
     for key in _LEGACY_QUIET_KEYS:
         data.pop(key, None)
         options.pop(key, None)
@@ -107,6 +119,7 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         data=data,
         options=options,
         version=2,
+        minor_version=2,
     )
     return True
 
@@ -124,7 +137,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
 
     # Companion platforms bind to the already loaded wrapper.
+    devices = dr.async_get(hass)
+    identifier = (DOMAIN, entry.entry_id)
+    previous_device = devices.async_get_device_by_identifier(identifier, entry.entry_id)
     await hass.config_entries.async_forward_entry_setups(entry, [Platform.TTS])
+    # Seed the new device from the 2.4 TTS entity. Current Core requires
+    # the main entity without a separate name to inherit its device area.
+    if not previous_device and (
+        device := devices.async_get_device_by_identifier(identifier, entry.entry_id)
+    ):
+        registry = er.async_get(hass)
+        tts_id = registry.async_get_entity_id("tts", DOMAIN, entry.entry_id)
+        if (
+            tts_id
+            and (item := registry.async_get(tts_id))
+            and item.area_id
+            and not device.area_id
+        ):
+            assigned = devices.async_update_device(device.id, area_id=item.area_id)
+            if assigned and assigned.area_id == item.area_id and not item.name:
+                registry.async_update_entity(tts_id, area_id=None)
     await hass.config_entries.async_forward_entry_setups(
         entry, [Platform.SENSOR, Platform.SELECT]
     )
@@ -136,15 +168,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             entity.refresh_capabilities()
             entity.async_write_ha_state()
             entity.status.refresh(
-                catalog_changed=event is not None
-                and event.data["entity_id"] == entity.underlying_entity_id
-                and (
-                    event.data.get("old_state") is None
-                    or event.data.get("new_state") is None
-                    or event.data["old_state"].state == "unavailable"
-                    or event.data["new_state"].state == "unavailable"
-                    or event.data["old_state"].attributes
-                    != event.data["new_state"].attributes
+                catalog_changed=event is None
+                or (
+                    event.data["entity_id"] == entity.underlying_entity_id
+                    and (
+                        event.data.get("old_state") is None
+                        or event.data.get("new_state") is None
+                        or event.data["old_state"].state == "unavailable"
+                        or event.data["new_state"].state == "unavailable"
+                        or event.data["old_state"].attributes
+                        != event.data["new_state"].attributes
+                    )
                 )
             )
 
@@ -165,6 +199,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             )
         )
 
+    # Providers can finish loading while the companion platforms are starting.
+    # Subscribe first, then reconcile state and the dropdown's cached catalogue.
+    _async_underlying_state_changed(None)
+
     update_lock = asyncio.Lock()
 
     async def _updated(hass: HomeAssistant, updated: ConfigEntry) -> None:
@@ -174,6 +212,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if entity is None:
                 return
             current = entry_config(updated)
+            if (
+                device := devices.async_get_device_by_identifier(
+                    identifier, entry.entry_id
+                )
+            ) and device.name != updated.title:
+                devices.async_update_device(device.id, name=updated.title)
             if any(current.get(key) != config.get(key) for key in PROVIDER_KEYS):
                 await hass.config_entries.async_reload(updated.entry_id)
             else:

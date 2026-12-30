@@ -222,7 +222,7 @@ test("routing panel edits, reorders, and saves the exact visible rules", async (
 
   await page.locator("#save-rules").click();
   await expect(page.locator("#routing-status")).toHaveText(
-    "Routing rules saved."
+    "Changes saved."
   );
   await expect(page.locator("#routing-status")).toHaveClass(/success/);
 

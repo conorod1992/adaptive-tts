@@ -1,5 +1,2 @@
-ha-ffmpeg>=3.2.0
-mutagen>=1.47.0
--c requirements_test_constraints.txt
+-r requirements_real_ha_base.txt
 pytest-homeassistant-custom-component==0.13.375
-playwright==1.66.1

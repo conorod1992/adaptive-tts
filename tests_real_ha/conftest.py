@@ -38,6 +38,7 @@ async def wrapper(hass, tmp_path):
         domain=DOMAIN,
         title="Kitchen",
         version=2,
+        minor_version=2,
         data={CONF_UNDERLYING_TTS_ENTITY: PRIMARY},
         options={CONF_ROUTING_RULES: [rule()]},
     )

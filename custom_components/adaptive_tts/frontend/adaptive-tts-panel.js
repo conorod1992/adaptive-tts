@@ -89,6 +89,9 @@ class AdaptiveTtsPanel extends HTMLElement {
               </select>
             </label>
             <label id="deadline" hidden>Until (your local time)<input type="datetime-local" id="override-until"></label>
+            <label id="next-expiry">Expire after (seconds)
+              <input type="number" min="1" max="86400" step="1" id="expires-in" placeholder="Optional, 1–86400">
+            </label>
             <label>Language
               <select id="override-language"></select>
             </label>
@@ -106,7 +109,7 @@ class AdaptiveTtsPanel extends HTMLElement {
               </select>
             </label>
             <button id="clear-override" class="secondary">Clear override</button>
-            <span class="hint">Persistent overrides survive Home Assistant restarts. Next-request overrides are consumed by the next synthesis request.</span>
+            <span class="hint">Persistent overrides survive restarts. A next-request override lasts until the next synthesis, expiry or restart.</span>
           </div>
           <div id="override-error" class="error" role="alert"></div>
           <div id="override-success" class="success" role="status"></div>
@@ -153,6 +156,7 @@ class AdaptiveTtsPanel extends HTMLElement {
 
     this.shadowRoot.getElementById("override-duration").onchange = (event) => {
       this.shadowRoot.getElementById("deadline").hidden = event.target.value !== "until";
+      this.shadowRoot.getElementById("next-expiry").hidden = event.target.value !== "next_request";
     };
     this.shadowRoot
       .getElementById("override-language")
@@ -311,6 +315,11 @@ class AdaptiveTtsPanel extends HTMLElement {
     if (
       context.scope !== undefined &&
       this.shadowRoot.getElementById("override-scope").value !== context.scope
+    )
+      return false;
+    if (
+      context.expiry !== undefined &&
+      this.shadowRoot.getElementById("expires-in")?.value !== context.expiry
     )
       return false;
     if (
@@ -530,11 +539,18 @@ class AdaptiveTtsPanel extends HTMLElement {
       const until = new Date(context.until);
       if (context.duration === "until" && !(until.getTime() > Date.now()))
         throw new Error("Choose a future date and time.");
+      if (context.duration === "next_request") {
+        const field = this.shadowRoot.getElementById("expires-in");
+        context.expiry = field?.value;
+        if (field?.validity && !field.validity.valid)
+          throw new Error("Enter a whole number of seconds from 1 to 86400, or leave expiry blank.");
+      }
       await this._hass.callService("adaptive_tts", "set_voice_override", {
         entity_id: context.entityId,
         language: context.language,
         voice: context.voice,
         duration: context.duration,
+        ...(context.expiry ? { expires_in: Number(context.expiry) } : {}),
         ...(context.duration === "until" ? { until: until.toISOString() } : {}),
       });
       if (!this._overrideActionIsCurrent(requestId, context)) return;

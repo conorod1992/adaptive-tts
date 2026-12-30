@@ -6,7 +6,7 @@ import asyncio
 import logging
 from collections.abc import Iterable
 from contextlib import AsyncExitStack
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import voluptuous as vol
 from homeassistant.const import ATTR_ENTITY_ID
@@ -19,6 +19,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import (
     ATTR_DURATION,
+    ATTR_EXPIRES_IN,
     ATTR_LANGUAGE,
     ATTR_SCOPE,
     ATTR_UNTIL,
@@ -34,6 +35,7 @@ from .const import (
     SERVICE_CLEAR_VOICE_OVERRIDE,
     SERVICE_SET_VOICE_OVERRIDE,
 )
+from .settings import whole_seconds
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -49,6 +51,9 @@ def _non_empty_string(value) -> str:
 _SET_SCHEMA = cv.make_entity_service_schema(
     {
         vol.Optional(ATTR_UNTIL): cv.datetime,
+        vol.Optional(ATTR_EXPIRES_IN): vol.All(
+            whole_seconds, vol.Range(min=1, max=86400)
+        ),
         vol.Required(ATTR_LANGUAGE): _non_empty_string,
         vol.Required(ATTR_VOICE): _non_empty_string,
         vol.Optional(ATTR_DURATION, default=DURATION_NEXT_REQUEST): vol.In(
@@ -223,6 +228,9 @@ def async_register_services(hass: HomeAssistant) -> None:
     async def _set_voice_override(call: ServiceCall) -> None:
         entities = await _targets(hass, call)
         until = call.data.get(ATTR_UNTIL)
+        expires_in = call.data.get(ATTR_EXPIRES_IN)
+        if expires_in is not None and call.data[ATTR_DURATION] != DURATION_NEXT_REQUEST:
+            raise ServiceValidationError("expires_in only applies to next_request")
         if (call.data[ATTR_DURATION] == DURATION_UNTIL) != (until is not None):
             raise ServiceValidationError(
                 "Provide an expiration only for a timed override"
@@ -232,7 +240,11 @@ def async_register_services(hass: HomeAssistant) -> None:
             call.data[ATTR_LANGUAGE],
             call.data[ATTR_VOICE],
             call.data[ATTR_DURATION],
-            dt_util.as_utc(until) if until else None,
+            dt_util.utcnow() + timedelta(seconds=expires_in)
+            if expires_in
+            else dt_util.as_utc(until)
+            if until
+            else None,
         )
 
     async def _clear_voice_override(call: ServiceCall) -> None:

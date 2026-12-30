@@ -65,5 +65,8 @@ async def test_underlying_state_change_refreshes_wrapper_state(hass) -> None:
         assert await async_setup_entry(hass, entry) is True
 
     assert captured["entity_id"] == "tts.source"
+    # Reconcile once at setup, then once for each subsequent event.
+    wrapper.async_write_ha_state.assert_called_once_with()
+    wrapper.async_write_ha_state.reset_mock()
     captured["action"](None)
     wrapper.async_write_ha_state.assert_called_once_with()

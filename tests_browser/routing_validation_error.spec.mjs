@@ -120,7 +120,7 @@ test("backend save rejection preserves the user's draft for retry", async ({ pag
 
   await page.locator("#save-rules").click();
   await expect(page.locator("#routing-status")).toHaveText(
-    "Routing rules saved."
+    "Changes saved."
   );
   await expect(page.locator("#routing-status")).toHaveClass(/success/);
 

@@ -1,0 +1,4 @@
+-r requirements_real_ha_base.txt
+# This plugin version targets the oldest Core listed in hacs.json.
+pytest-homeassistant-custom-component==0.13.354
+homeassistant==2026.8.0

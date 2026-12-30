@@ -37,6 +37,15 @@ set_voice_override:
               value: until_changed
             - label: Until a date and time
               value: until
+    expires_in:
+      name: Next request expiry
+      description: Optional number of seconds before an unused next-request voice expires.
+      selector:
+        number:
+          min: 1
+          max: 86400
+          mode: box
+          unit_of_measurement: s
     until:
       name: Expiration
       description: Required only for a timed override. Uses the Home Assistant time zone.

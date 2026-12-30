@@ -15,6 +15,13 @@ from .routing import RoutingVoice
 if TYPE_CHECKING:
     from .tts import AdaptiveTTSEntity
 
+LONG_MESSAGE_CHARS = 500
+
+
+def message_scope(message: str) -> str:
+    """Classify a completed message once, before choosing a provider."""
+    return "long" if len(message) >= LONG_MESSAGE_CHARS else "short"
+
 
 @dataclass(frozen=True, slots=True)
 class VoiceOverride:
@@ -36,7 +43,9 @@ class PolicySnapshot:
     routes: tuple[RoutingVoice, ...]
     override_scope: str | None
     voice_override: VoiceOverride | None
-    epoch: str | None
+    require_voice: bool
+    backup_voices: dict[str, str]
+    primary_key: str
     available: bool
 
     def cache_key(self, nonce: str, catalog: tuple = ()) -> str:
@@ -47,7 +56,9 @@ class PolicySnapshot:
             "backup": self.backup,
             "available": self.available,
             "defaults": self.defaults,
-            "epoch": self.epoch,
+            "identity": self.primary_key,
+            "require_voice": self.require_voice,
+            "backup_voices": self.backup_voices,
             "catalog": catalog,
             "routes": [asdict(route) for route in self.routes],
             "override": (override.language, override.voice) if override else None,
@@ -55,7 +66,7 @@ class PolicySnapshot:
         if self.override_scope == SCOPE_NEXT_REQUEST:
             # Concurrent streams must never reuse a one-shot cache entry.
             data["request"] = nonce
-        return "adaptive-v3:" + json.dumps(
+        return "adaptive-v4:" + json.dumps(
             data, sort_keys=True, separators=(",", ":"), default=str
         )
 
@@ -69,6 +80,8 @@ class ResolvedRequest:
     options: dict[str, Any]
     reason: str
     rule: RoutingVoice | None = None
+    override_token: str | None = None
+    deferred: bool = field(default=False, compare=False)
 
 
 @dataclass(slots=True, eq=False)
@@ -88,6 +101,8 @@ class PreparedPolicy:
     bound: PolicySnapshot | None = None
     actual: ResolvedRequest | None = None
     catalog: tuple | None = None
+    key: str | None = None
+    preview_scope: str | None = None
 
     def bind(self) -> PolicySnapshot:
         if self.bound is None:
@@ -108,4 +123,22 @@ class PreparedPolicy:
         if self.catalog is None:
             owner = self.owner()
             self.catalog = owner.cache_catalog(policy) if owner else ()
-        return policy.cache_key(self.nonce, self.catalog)
+            if owner and (selected := owner.cache_request(self, policy)):
+                # Core shares in-flight results before an eventual fallback
+                # can be detached. Isolate requests that forbid that fallback.
+                strict = policy.require_voice and policy.voice_override is not None
+                prefix = "adaptive-v5-required:" if strict else "adaptive-v5:"
+                self.key = prefix + json.dumps(
+                    (
+                        policy.primary_key,
+                        selected.language,
+                        selected.options,
+                        self.nonce
+                        if policy.override_scope == SCOPE_NEXT_REQUEST
+                        else None,
+                    ),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    default=str,
+                )
+        return self.key or policy.cache_key(self.nonce, self.catalog)

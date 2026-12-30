@@ -16,8 +16,9 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
 
 from .const import CACHE_POLICY_OPTION, DOMAIN
-from .policy import PreparedPolicy
+from .policy import PreparedPolicy, message_scope
 from .providers import provider_defaults, usable
+from .settings import speech_settings
 from .tts import AdaptiveTTSEntity
 
 _LOGGER = logging.getLogger(__name__)
@@ -82,6 +83,7 @@ def _engine_info(hass: HomeAssistant, engine_id: str, language: str | None) -> d
         entry_id = engine._entry.entry_id
         extra = {
             "config_entry_id": entry_id,
+            "settings": speech_settings(engine._entry),
             "backup_entity_id": engine.provider_ids[1],
             "primary_available": usable(engine._underlying),
             "status": engine.status.current,
@@ -251,6 +253,9 @@ async def create_preview(hass: HomeAssistant, msg: dict[str, Any]) -> dict[str, 
     )
     try:
         if isinstance(engine, AdaptiveTTSEntity):
+            prepared = (stream.options or {}).get(CACHE_POLICY_OPTION)
+            if isinstance(prepared, PreparedPolicy):
+                prepared.preview_scope = message_scope(msg["message"])
             resolved = await engine.async_resolve_request_for_preflight(
                 stream.language, stream.options
             )
