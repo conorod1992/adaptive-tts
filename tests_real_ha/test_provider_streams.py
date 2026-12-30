@@ -5,9 +5,10 @@ provider's own background task is waiting for the end of the second sentence.
 """
 
 import asyncio
+import base64
 import inspect
 from contextlib import asynccontextmanager
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -20,8 +21,10 @@ from homeassistant.components.elevenlabs.tts import ElevenLabsTTSEntity
 from homeassistant.components.openai_conversation import tts as openai_tts
 from homeassistant.components.tts import TTSAudioRequest, TTSAudioResponse
 from homeassistant.components.wyoming import tts as wyoming
+from homeassistant.config_entries import ConfigSubentry
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.adaptive_tts.const import (
     CONF_BACKUP,
@@ -238,27 +241,8 @@ async def test_real_sdk_failures_and_slow_last_attempt(
     hass, wrapper, monkeypatch, fault, reason
 ):
     entry, sources = wrapper
-    request = httpx.Request("POST", "https://example.invalid/")
     if fault.startswith("openai"):
-        client = Mock()
-        provider = openai_tts.OpenAITTSEntity.__new__(openai_tts.OpenAITTSEntity)
-        provider.entry = SimpleNamespace(runtime_data=client)
-        provider.subentry = SimpleNamespace(data={openai_tts.CONF_CHAT_MODEL: "test"})
-
-        @asynccontextmanager
-        async def create(**kwargs):
-            if fault == "openai":
-                raise openai.APIConnectionError(request=request)
-            if fault == "openai_timeout":
-                raise openai.APITimeoutError(request=request)
-
-            async def parts():
-                await asyncio.sleep(0.06)
-                yield b"slow"
-
-            yield SimpleNamespace(iter_bytes=parts)
-
-        client.audio.speech.with_streaming_response.create = create
+        provider = openai_provider(fault)
         voice = "alloy"
     else:
         reply = Reply(stall=False)
@@ -282,7 +266,8 @@ async def test_real_sdk_failures_and_slow_last_attempt(
         voice = "soft"
     provider.hass = hass
     sources[PRIMARY] = provider
-    hass.states.async_set("input_boolean.night", "on")
+    if reason is not None:
+        hass.states.async_set("input_boolean.night", "on")
     hass.config_entries.async_update_entry(
         entry, options={CONF_ROUTING_RULES: [rule(voice=voice)]}
     )
@@ -290,10 +275,17 @@ async def test_real_sdk_failures_and_slow_last_attempt(
     entity = hass.data[DOMAIN][DATA_ENTITIES][entry.entry_id]
     if reason is None:
         monkeypatch.setattr(type(entity), "first_audio_timeout", 0.02)
-        assert await entity.async_get_tts_audio("Slow.", "en-US", {}) == (
-            "mp3",
-            b"slow",
-        )
+        extension, data = await entity.async_get_tts_audio("Slow.", "en-US", {})
+        if provider.async_supports_streaming_input():
+            # Realtime returns WAV and leaves the final encode to Core.
+            assert (
+                extension == "wav"
+                and data.startswith(b"RIFF")
+                and data.endswith(bytes(4800))
+            )
+        else:
+            assert (extension, data) == ("mp3", b"slow")
+        assert not entity.status.last_error
         return
     for _ in range(2):
         if fault.startswith("openai"):
@@ -306,3 +298,88 @@ async def test_real_sdk_failures_and_slow_last_attempt(
         assert entity.status.last_error["reason"] == reason
         assert not entity.status.current["rule_errors"]
         assert "private" not in str(entity.status.current)
+
+
+def openai_provider(fault=None, reply=None):
+    """Use Core's actual constructor and synthesis, replacing only SDK transports."""
+    client = Mock()
+    entry = MockConfigEntry(domain="openai_conversation")
+    entry.runtime_data = client
+    subentry = ConfigSubentry(
+        subentry_type="tts",
+        title="Speech",
+        unique_id=None,
+        data=MappingProxyType({openai_tts.CONF_CHAT_MODEL: "test"}),
+    )
+    provider = openai_tts.OpenAITTSEntity(entry, subentry)
+    request = httpx.Request("POST", "https://example.invalid/")
+
+    async def transport():
+        if reply:
+            # Realtime reads ahead only after the current sentence completes.
+            reply.failed = True
+            raise openai.APIConnectionError(request=request)
+        if fault == "openai":
+            raise openai.APIConnectionError(request=request)
+        if fault == "openai_timeout":
+            raise openai.APITimeoutError(request=request)
+        if fault == "openai_slow":
+            await asyncio.sleep(0.06)
+
+    @asynccontextmanager
+    async def create(**kwargs):
+        assert kwargs["voice"] in ("alloy", "marin", "cedar")
+        await transport()
+
+        async def parts():
+            yield b"slow"
+
+        yield SimpleNamespace(iter_bytes=parts)
+
+    @asynccontextmanager
+    async def connect(**kwargs):
+        connection = AsyncMock()
+
+        async def events():
+            await transport()
+            yield SimpleNamespace(
+                type="response.output_audio.delta",
+                delta=base64.b64encode(bytes(4800)).decode(),
+            )
+            yield SimpleNamespace(
+                type="response.done", response=SimpleNamespace(status="completed")
+            )
+
+        connection.__aiter__.side_effect = events
+        yield connection
+
+    client.audio.speech.with_streaming_response.create = create
+    client.realtime.connect = connect
+    return provider
+
+
+async def test_openai_complete_reply_on_transport_failure(hass, wrapper):
+    """Legacy sends full text, Realtime can fail with more input pending."""
+    entry, sources = wrapper
+    reply = Reply(stall=False)
+    primary = openai_provider(reply=reply)
+    primary.hass = hass
+    sources[PRIMARY] = primary
+    sources[BACKUP].async_supports_streaming_input = lambda: True
+    sources[BACKUP].async_stream_tts_audio = reply.backup
+    hass.config_entries.async_update_entry(entry, options={CONF_BACKUP: BACKUP})
+    await hass.async_block_till_done()
+    entity = hass.data[DOMAIN][DATA_ENTITIES][entry.entry_id]
+    if not primary.async_supports_streaming_input():
+        reply.resume.set()
+    async with asyncio.timeout(5):
+        result = await entity.async_stream_tts_audio(
+            TTSAudioRequest("en-US", {"voice": "alloy"}, reply.stream())
+        )
+        assert (
+            b"".join([chunk async for chunk in result.data_gen]).decode()
+            == PREFIX + SUFFIX
+        )
+    assert reply.failed
+    assert entity.status.last_error["reason"] == "Provider connection failed"
+    assert entity.status.last["provider"] == BACKUP
